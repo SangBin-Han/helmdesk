@@ -27,7 +27,7 @@ Outcome: merged | closed
 3. Prefer deleting and simplifying over adding; whenever you add a prose rule, check for an obsolete or redundant rule to remove or trim. Keep each stage file under 40 lines. Rules are in English, one line each, with the reason only when it is not obvious. No task history, no secrets.
    Before adding a rule, grep the harness for a rule it contradicts or repeats; a contradiction goes to a PM decision, not into the PR.
 4. Never edit files in the target repo or shared team settings from the retro. If a team rule should change, write the proposal in the report instead.
-5. Commit the harness change in the ai-team repo: `retro(<id>): <what changed>`. One commit per retro, so it can be reverted.
+5. Commit the harness change in the ai-team repo: `retro: <what changed>`, or `retro(<id>): ...` only for a task of the ai-team repo itself. One commit per retro, so it can be reverted. The repo is public: the branch name, message and diff hold no task id of another project and no company, customer or personal data; `retro.md` links the task to the commit hash.
 6. Append one line to `runs/metrics.csv`: id, repo, type, outcome, start_tokens, end_tokens, interventions, rework_count, model, date.
 7. Remove the worktree and local branch if the PR was merged: `node "<ai-team-root>/platform/remove-worktree.js" <worktree>` (never plain `git worktree remove` or `rm -rf`: they follow a linked `node_modules` into the main checkout), then `git branch -d`. Leave them if the PR was closed and ask the human.
 8. Write `runs/<id>/retro.md` in Korean: what changed in the harness and why, in 5 lines or fewer. Then finish with `worker_done`.
