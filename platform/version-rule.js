@@ -39,10 +39,17 @@ function mergedTags(root, rev = 'HEAD') {
   return r.status === 0 ? String(r.stdout || '').split(/\r?\n/).filter(Boolean) : [];
 }
 
+// mergedTags의 비동기판(AP-135). 페이지 서버가 디스크 버전을 읽을 때 쓴다. git: readGit(root, args).
+async function mergedTagsAsync(git, root, rev = 'HEAD') {
+  if (!root || !rev) return [];
+  const r = await git(root, ['tag', '--list', '--merged', rev]);
+  return r.ok ? r.out.split(/\r?\n/).filter(Boolean) : [];
+}
+
 // "x.y.z" 문자열. 버전 제목이 없으면 ''.
 function versionString(changelog, tags = []) {
   const h = highestVersion(changelog, tags);
   return h ? h.version.join('.') : '';
 }
 
-module.exports = { VERSION_RE, TAG_RE, cmpVersion, highestVersion, mergedTags, versionString };
+module.exports = { VERSION_RE, TAG_RE, cmpVersion, highestVersion, mergedTags, mergedTagsAsync, versionString };

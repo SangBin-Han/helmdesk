@@ -15,6 +15,7 @@ const fs = require('fs');
 const path = require('path');
 const net = require('net');
 const { spawnSync } = require('child_process');
+const { createLane } = require('./run-child');
 
 const PREV_DIR = ['worktrees', 'ai-team', '_server-prev'];
 const FILES = {
@@ -71,21 +72,25 @@ function screenLines(ledgerText) {
 }
 
 // 이전 버전 폴더를 실행 중인 커밋으로 새로 만든다. 이미 있으면 지우고 만든다. 실패하면 이유를 돌려준다.
-function archivePrev(root, head) {
+// AP-135: 페이지 서버가 부르므로 비동기다. git이 시간 안에 끝나지 않으면 실패로 돌려주고 재시작하지 않는다.
+const archiveLane = createLane();
+async function archivePrev(root, head) {
   const dir = path.join(root, ...PREV_DIR);
-  const git = args => spawnSync('git', ['-C', root, ...args], { encoding: 'utf8', windowsHide: true, timeout: 60000 });
+  const git = (args, cwd = root) => archiveLane.run('git', ['-C', cwd, ...args], { timeout: 60000 });
   if (fs.existsSync(dir)) {
-    const cur = spawnSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
-    if (cur.status === 0 && cur.stdout.trim() === head) {
+    const cur = await git(['rev-parse', 'HEAD'], dir);
+    if (cur.ok && cur.out.trim() === head) {
       try { fs.copyFileSync(path.join(root, 'platform', 'config.json'), path.join(dir, 'platform', 'config.json')); } catch { /* 없다. */ }
       return { ok: true, dir };
     }
-    git(['worktree', 'remove', '--force', dir]);
-    if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
-    git(['worktree', 'prune']);
+    if (cur.timedOut) return { ok: false, dir, reason: 'git이 시간 안에 끝나지 않았습니다.' };
+    const gone = await git(['worktree', 'remove', '--force', dir]);
+    if (gone.timedOut) return { ok: false, dir, reason: 'git이 시간 안에 끝나지 않았습니다.' };
+    if (fs.existsSync(dir)) await fs.promises.rm(dir, { recursive: true, force: true });
+    await git(['worktree', 'prune']);
   }
-  const r = git(['worktree', 'add', '--detach', dir, head]);
-  if (r.status !== 0) return { ok: false, dir, reason: `${r.stdout || ''}${r.stderr || ''}`.trim().slice(0, 400) };
+  const r = await git(['worktree', 'add', '--detach', dir, head]);
+  if (!r.ok) return { ok: false, dir, reason: r.timedOut ? 'git이 시간 안에 끝나지 않았습니다.' : `${r.out}${r.err}`.trim().slice(0, 400) };
   // platform/config.json은 git에 없다. 되돌린 서버가 같은 설정으로 켜지도록 복사한다.
   try { fs.copyFileSync(path.join(root, 'platform', 'config.json'), path.join(dir, 'platform', 'config.json')); } catch { /* 설정 파일이 없으면 기본값으로 켜진다. */ }
   return { ok: true, dir };

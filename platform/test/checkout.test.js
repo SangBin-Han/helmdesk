@@ -25,68 +25,68 @@ function repo(t) {
 }
 const keys = x => x.warnings.map(w => w.key);
 
-test('main이고 origin/main과 같고 lock이 없으면 경고가 없다', t => {
+test('main이고 origin/main과 같고 lock이 없으면 경고가 없다', async t => {
   const { root } = repo(t);
-  const x = checkout.inspect(root);
+  const x = await checkout.inspect(root);
   assert.equal(x.branch, 'main');
   assert.equal(x.behind, 0);
   assert.equal(x.lockMin, -1);
   assert.deepEqual(x.warnings, []);
 });
 
-test('main이 아닌 브랜치에 있으면 경고한다', t => {
+test('main이 아닌 브랜치에 있으면 경고한다', async t => {
   const { root, git } = repo(t);
   git('checkout', '-qb', 'ex-10-topic');
-  const x = checkout.inspect(root);
+  const x = await checkout.inspect(root);
   assert.deepEqual(keys(x), ['branch']);
   assert.match(x.warnings[0].text, /main이 아니라 ex-10-topic 브랜치/);
   assert.equal(x.behind, null); // 다른 브랜치에서는 뒤처진 수를 세지 않는다.
 });
 
-test('브랜치 없이(detached) 있으면 경고한다', t => {
+test('브랜치 없이(detached) 있으면 경고한다', async t => {
   const { root, git, first } = repo(t);
   git('checkout', '-q', '--detach', first);
-  const x = checkout.inspect(root);
+  const x = await checkout.inspect(root);
   assert.deepEqual(keys(x), ['branch']);
   assert.equal(x.warnings[0].stamp, 'detached');
   assert.match(x.warnings[0].text, /브랜치 없이 커밋 [0-9a-f]{7}/);
 });
 
-test('로컬 origin/main보다 뒤면 커밋 수를 알린다', t => {
+test('로컬 origin/main보다 뒤면 커밋 수를 알린다', async t => {
   const { root, git, commit, first } = repo(t);
   commit('b.txt');
   const third = commit('c.txt');
   git('update-ref', 'refs/remotes/origin/main', third);
   git('reset', '-q', '--hard', first);
-  const x = checkout.inspect(root);
+  const x = await checkout.inspect(root);
   assert.equal(x.behind, 2);
   assert.deepEqual(keys(x), ['behind']);
   assert.match(x.warnings[0].text, /origin\/main보다 2커밋 뒤/);
 });
 
-test('index.lock은 10분이 넘어야 경고한다', t => {
+test('index.lock은 10분이 넘어야 경고한다', async t => {
   const { root } = repo(t);
   const lock = path.join(root, '.git', 'index.lock');
   fs.writeFileSync(lock, '');
   const at = (Date.now() - 5 * 60000) / 1000;
   fs.utimesSync(lock, at, at);
-  assert.deepEqual(checkout.inspect(root).warnings, []);
+  assert.deepEqual((await checkout.inspect(root)).warnings, []);
   const old = (Date.now() - 11 * 60000) / 1000;
   fs.utimesSync(lock, old, old);
-  const x = checkout.inspect(root);
+  const x = await checkout.inspect(root);
   assert.deepEqual(keys(x), ['lock']);
   assert.match(x.warnings[0].text, /index\.lock이 1[01]분째/);
   assert.ok(fs.existsSync(lock), 'lock을 지우지 않는다');
 });
 
-test('inspect는 git 상태를 바꾸지 않고, 읽지 못하면 경고하지 않는다', t => {
+test('inspect는 git 상태를 바꾸지 않고, 읽지 못하면 경고하지 않는다', async t => {
   const { root, git } = repo(t);
   git('checkout', '-qb', 'other');
   const before = [git('rev-parse', 'HEAD'), git('symbolic-ref', 'HEAD'), git('rev-parse', 'refs/remotes/origin/main')];
-  checkout.inspect(root);
+  await checkout.inspect(root);
   assert.deepEqual([git('rev-parse', 'HEAD'), git('symbolic-ref', 'HEAD'), git('rev-parse', 'refs/remotes/origin/main')], before);
   const calls = [];
-  const x = checkout.inspect(root, Date.now(), { run: (r, a) => { calls.push(a[0]); return { ok: false, out: '' }; } });
+  const x = await checkout.inspect(root, Date.now(), { run: (r, a) => { calls.push(a[0]); return { ok: false, out: '' }; } });
   assert.deepEqual(x.warnings, []);
   assert.ok(calls.every(c => ['symbolic-ref', 'rev-parse', 'rev-list'].includes(c)), calls.join(','));
 });
@@ -158,7 +158,14 @@ function boot() {
     if (a[0] === 'status' || a[0] === 'diff') return ok('');
     return no;
   }
-  cp.spawn = (bin, args) => fake(args);
+  // AP-135: 실행 중인 서버는 git을 spawn으로 읽는다. 시작할 때 한 번만 spawnSync를 쓴다.
+  const fakeGit = args => {
+    const p = new EventEmitter(), r = gitAnswer(args);
+    p.stdout = new EventEmitter(); p.stderr = new EventEmitter(); p.kill = () => {};
+    setImmediate(() => { if (r.stdout) p.stdout.emit('data', r.stdout); p.emit('close', r.status); });
+    return p;
+  };
+  cp.spawn = (bin, args) => (bin === 'git' ? fakeGit(args || []) : fake(args));
   cp.spawnSync = (bin, args) => (bin === 'git' ? gitAnswer(args || []) : { status: 1, stdout: '', stderr: '' });
   require(process.argv[1]);
 }

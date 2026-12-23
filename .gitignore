@@ -121,6 +121,9 @@ platform/release-scrub.json
 !/platform/task-state.js
 !/platform/stalled.js
 !/platform/checkout.js
+!/platform/run-child.js
+!/platform/test/run-child.test.js
+!/platform/test/server-nonblocking.test.js
 !/platform/update.js
 !/platform/terminal-display.js
 !/platform/test/card-view.test.js

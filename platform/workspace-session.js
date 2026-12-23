@@ -226,7 +226,7 @@ function create(internal,send) {
     })();
   }
   async function handle(req,res,action,read) {
-    let writer,receipt;
+    let writer,receipt,grant,seed;
     try {
       installed(); sweep();
       const h=req.headers, host=h.host;
@@ -252,9 +252,9 @@ function create(internal,send) {
       requireThat(!bad,bad);
       installed();
       if(action==='bootstrap') {
-        const grant=seeds.get(b.seed);
+        grant=seeds.get(b.seed);
         requireThat(keys(b,'seed') && grant?.host===host && grant.until>Date.now(),403);
-        seeds.delete(b.seed);
+        seeds.delete(seed=b.seed);
         const doc=uid(),secret=uid(),recovery=uid(),run=uid();
         const session={secret,recovery,run,host,generation:0,writes:0,used:new Set([secret]),records:new Map(),until:Date.now()+300000};
         const menu=list(session,await registry.snapshotAsync());
@@ -351,7 +351,7 @@ function create(internal,send) {
           requireThat(same(p,t.plan));
           if(p.old && p.old.id!==p.row?.id) for(const session of sessions.values())
             requireThat(session.row?.id!==p.old.id && session.preparing!==p.old.id,423);
-          registry.commit(current,p.index,p.data);
+          await registry.commitAsync(current,p.index,p.data);
           const after=await registry.snapshotAsync(true);
           requireThat(after.version===registry.hash(registry.postimage(current,p.index,p.data)));
           return list(s,after);
@@ -359,7 +359,13 @@ function create(internal,send) {
         return send(res,200,result);
       }
       requireThat(false,403);
-    } catch(e) { return send(res,receipt?503:e.status||409,{error:'작업 공간과 설정을 다시 확인하세요.'}); }
+    } catch(e) {
+      // AP-135: 접근 권한을 확인하지 못했으면 503이다(win-acl.js). 접근은 409와 똑같이 거부한다.
+      // 첫 연결은 세션을 만들지 못했으므로 같은 seed로 다시 시도할 수 있게 되돌린다. 유효 시간은 늘리지 않는다.
+      if(e.status===503 && seed) seeds.set(seed,grant);
+      // workspace-shell.html은 첫 공간을 열 때 preview의 409만 다시 시도한다. 그래서 preview는 409로 둔다.
+      if(e.status===503 && action==='preview') e.status=409;
+      return send(res,receipt?503:e.status||409,{error:'작업 공간과 설정을 다시 확인하세요.'}); }
     finally { if(writer) writer.writes--; }
   }
   return {page,handle,close() {

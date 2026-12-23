@@ -46,7 +46,8 @@ function boot() {
     });
     return p;
   };
-  cp.spawn = (bin, args) => fake(args);
+  // AP-135: 서버는 git도 spawn으로 읽는다. 시작할 때처럼 실패로 답하고 Orca 호출 기록에는 넣지 않는다.
+  cp.spawn = (bin, args) => { if (bin === 'git') throw Error('git 없음'); return fake(args); };
   cp.spawnSync = () => ({ status: 1, stdout: '', stderr: '' });
   require(process.argv[1]);
 }

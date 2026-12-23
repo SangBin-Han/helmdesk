@@ -298,7 +298,7 @@ test('version.js가 "## [X.Y.Z] - 날짜" 제목을 읽고 [Unreleased]는 건�
   const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ai-team-ver-')));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   fs.mkdirSync(path.join(tmp, 'platform'));
-  for (const f of ['version.js', 'version-rule.js']) fs.copyFileSync(path.join(SRC, f), path.join(tmp, 'platform', f));
+  for (const f of ['version.js', 'version-rule.js', 'run-child.js']) fs.copyFileSync(path.join(SRC, f), path.join(tmp, 'platform', f));
   // AP-66이 versionInfo를 runningInfo(dir)로 바꿨다. 버전은 dir의 CHANGELOG.md에서 읽는다.
   const { runningInfo } = require(path.join(tmp, 'platform', 'version.js'));
   const versionInfo = () => runningInfo(tmp);
@@ -329,19 +329,19 @@ function verRepo(t, changelog) {
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   sh(tmp, ['init', '-q', '-b', 'main']);
   fs.mkdirSync(path.join(tmp, 'platform'));
-  for (const f of ['version.js', 'version-rule.js']) fs.copyFileSync(path.join(SRC, f), path.join(tmp, 'platform', f));
+  for (const f of ['version.js', 'version-rule.js', 'run-child.js']) fs.copyFileSync(path.join(SRC, f), path.join(tmp, 'platform', f));
   fs.writeFileSync(path.join(tmp, 'CHANGELOG.md'), changelog);
   sh(tmp, ['add', '.']);
   sh(tmp, ['commit', '-q', '-m', 'init']);
   return tmp;
 }
 
-test('version.js: 순서가 뒤섞인 CHANGELOG에서 가장 높은 제목을 running과 disk 둘 다 보인다', t => {
+test('version.js: 순서가 뒤섞인 CHANGELOG에서 가장 높은 제목을 running과 disk 둘 다 보인다', async t => {
   const dir = verRepo(t, '# 변경 기록\n\n## [Unreleased]\n\n## [0.2.0] - 2026-12-18\n\n## [0.3.1] - 2026-12-18\n\n## [0.3.0] - 2026-12-17\n');
   const v = require(path.join(dir, 'platform', 'version.js'));
   const running = v.runningInfo(dir);
   assert.strictEqual(running.version, '0.3.1');
-  assert.strictEqual(v.diskInfo(running, ['platform/version.js'], dir).version, '0.3.1');
+  assert.strictEqual((await v.diskInfo(running, ['platform/version.js'], dir)).version, '0.3.1');
 });
 
 test('version.js: 맨 위 제목보다 새 태그가 HEAD에 있으면 그 태그를 보이고, 다른 브랜치의 태그는 무시한다', t => {

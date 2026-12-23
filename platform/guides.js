@@ -8,7 +8,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const { spawnSync } = require('child_process');
+const { readGit } = require('./run-child');
 
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,40}$/;
 const RULE_RE = /^harness\/(pm|worker|worker-code|design-lead|dev-lead|security-lead)\.md$/;
@@ -97,11 +97,28 @@ function check(root, rel, platform = '') {
 }
 
 // git log로 최근 변경 10개. 하루 자동 커밋(AP-25, tidy.js)과 작업 커밋이 이력이 된다. git이 없거나 실패하면 빈 목록이다.
+// AP-135: 요청은 git을 기다리지 않는다. 마지막으로 읽은 목록을 바로 주고, HISTORY_MS가 지났으면 뒤에서 새로 읽는다.
+// 아직 읽지 못했거나 git이 답하지 않으면 그 사실을 목록 맨 앞 한 줄로 알린다.
+const HISTORY_MS = 10000;
+const histories = new Map(); // 문서 경로 → { at: 읽은 시각, tried: 마지막 시도, list, timedOut, busy }
+const historyNote = subject => ({ hash: '-', at: '', subject });
 function history(root, rel) {
-  const r = spawnSync('git', ['-C', root, 'log', '-n', '10', '--format=%h%x09%ad%x09%s', '--date=format-local:%Y-%m-%d %H:%M', '--', rel],
-    { encoding: 'utf8', windowsHide: true, timeout: 10000, shell: false, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_LITERAL_PATHSPECS: '1' } });
-  if (r.status !== 0 || !r.stdout) return [];
-  return r.stdout.trim().split('\n').filter(Boolean).map(l => { const [hash, at, ...s] = l.split('\t'); return { hash, at, subject: s.join('\t').slice(0, 200) }; });
+  const key = path.join(root, rel);
+  let h = histories.get(key);
+  if (!h) histories.set(key, h = { at: 0, tried: 0, list: [], timedOut: false, busy: null });
+  if (!h.busy && Date.now() - h.tried >= HISTORY_MS) {
+    h.busy = readHistory(root, rel).then(list => { h.list = list; h.at = Date.now(); h.timedOut = false; }, () => { h.timedOut = true; })
+      .then(() => { h.tried = Date.now(); h.busy = null; });
+  }
+  if (h.timedOut) return [historyNote(`git이 답하지 않아 변경 이력을 새로 읽지 못했습니다. 마지막 확인: ${h.at ? new Date(h.at).toLocaleString('ko-KR') : '없음'}`), ...h.list];
+  if (!h.at) return [historyNote('변경 이력을 읽는 중입니다. 잠시 뒤 다시 여세요.')];
+  return h.list;
+}
+async function readHistory(root, rel) {
+  const r = await readGit(root, ['log', '-n', '10', '--format=%h%x09%ad%x09%s', '--date=format-local:%Y-%m-%d %H:%M', '--', rel],
+    { env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_LITERAL_PATHSPECS: '1' } });
+  if (!r.ok || !r.out) return [];
+  return r.out.trim().split('\n').filter(Boolean).map(l => { const [hash, at, ...s] = l.split('\t'); return { hash, at, subject: s.join('\t').slice(0, 200) }; });
 }
 
 // 역할 목록과 문서마다 수정 시각, 변경 이력. 문서 본문은 보내지 않는다(read로 따로 읽는다).

@@ -6,7 +6,8 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const taskState = require('./task-state');
-const { spawn, spawnSync } = require('child_process');
+const { spawn } = require('child_process'); // 서버에서는 동기 실행(spawnSync)을 쓰지 않는다(AP-135). run-child.js를 쓴다.
+const runChild = require('./run-child');
 
 const LOCAL = process.env.AI_TEAM_LOCAL === '1';
 const workspace = LOCAL ? require('./workspaces').current() : null;
@@ -64,15 +65,42 @@ const versionMod = require('./version');
 // 서버가 시작할 때의 버전. 페이지와 자동 재시작(AP-66)이 지금 디스크의 값과 비교해 재시작이 필요한지 판단한다.
 // 비교하는 파일은 서버가 실제로 불러온 platform/ 아래 파일(require.cache)이다. 목록은 판정할 때마다 다시 만든다.
 const RUNNING = versionMod.runningInfo();
-let diskVersion = { at: 0, info: null };
-function diskNow(force) {
-  if (force || !diskVersion.info || Date.now() - diskVersion.at > 10000) {
-    const info = versionMod.diskInfo(RUNNING, versionMod.loadedFiles());
-    // AP-97: 메인 checkout의 브랜치, origin/main보다 뒤인지, 오래된 index.lock. 읽기만 한다. 실패하면 경고 없이 둔다.
-    if (!LOCAL && RUNNING.git) { try { info.checkout = checkoutMod.inspect(versionMod.watchRoot()); } catch { info.checkout = null; } }
-    diskVersion = { at: Date.now(), info };
-  }
-  return diskVersion.info;
+// AP-135: git은 뒤에서 한 번에 하나씩 읽는다. 요청은 기다리지 않고 마지막 값을 받는다(diskNow).
+// 재시작처럼 행동을 정하는 확인은 diskFresh()로 부른 뒤에 시작한 읽기를 기다리고, 읽지 못하면 행동하지 않는다.
+const DISK_MS = 10000;
+const DISK_SLOW_MS = 20000; // 읽기가 이보다 오래 걸리면 화면에 알린다
+const diskState = { at: 0, info: null, tried: 0, failed: false, reading: null, startedAt: 0, next: null };
+function readDisk() {
+  diskState.startedAt = Date.now();
+  diskState.reading = (async () => {
+    const info = await versionMod.diskInfo(RUNNING, versionMod.loadedFiles());
+    // AP-97: 메인 checkout의 브랜치, origin/main보다 뒤인지, 오래된 index.lock. 읽기만 한다.
+    if (!LOCAL && RUNNING.git) info.checkout = await checkoutMod.inspect(versionMod.watchRoot());
+    diskState.at = Date.now(); diskState.info = info; diskState.failed = false;
+    return info;
+  })();
+  const end = () => { diskState.tried = Date.now(); diskState.reading = null; };
+  diskState.reading.then(end, () => { diskState.failed = true; end(); });
+  return diskState.reading;
+}
+// 진행 중인 읽기는 부르기 전에 시작했으므로 쓰지 않는다. 그 읽기가 끝난 뒤 새로 읽는다. 기다리는 곳이 여럿이면 새 읽기 하나를 함께 쓴다.
+function diskFresh() {
+  diskState.next ??= (async () => {
+    await null; // next를 넣은 뒤에 이어 간다. 바로 이어 가면 아래의 next = null이 먼저 실행돼 끝난 읽기가 계속 남는다.
+    while (diskState.reading) await diskState.reading.catch(() => {});
+    diskState.next = null;
+    return readDisk();
+  })();
+  return diskState.next;
+}
+function diskNow() {
+  if (!diskState.reading && !diskState.next && Date.now() - diskState.tried > DISK_MS) readDisk().catch(() => {});
+  return versionMod.withConfig(diskState.info || { version: '', commit: '', head: '', git: RUNNING.git, runningCommit: '', dirty: null, gitOp: null, codeUnknown: true, codeChanged: false }, RUNNING);
+}
+// 마지막 읽기가 실패했거나 오래 걸리면 화면에 보일 문구. PM·CoS 알림(checkoutWarnings)에는 넣지 않는다.
+function diskProblem(now = Date.now()) {
+  if (!diskState.failed && !(diskState.reading && now - diskState.startedAt > DISK_SLOW_MS)) return [];
+  return [`git이 답하지 않아 디스크 버전과 메인 checkout 상태를 새로 확인하지 못했습니다. 마지막 확인: ${diskState.at ? new Date(diskState.at).toLocaleTimeString('ko-KR', { hour12: false }) : '없음'}`];
 }
 const checkoutMod = require('./checkout');
 // AP-94: 업데이트 확인이 켜져 있고 원격 주소가 고정돼 있으면 "origin/main보다 뒤" 경고는 업데이트 알림이 맡는다.
@@ -84,9 +112,11 @@ function updateOwnsBehind() {
   return s.mode === 'on' && !!s.remote;
 }
 function versionState() {
-  const disk = diskNow();
-  return { running: { version: RUNNING.version, commit: disk.runningCommit, head: RUNNING.head }, disk: { version: disk.version, commit: disk.commit, head: disk.head },
-    restart: disk.restart, auto: LOCAL ? null : autoRestartView(disk), checkout: checkoutWarnings(disk).map(w => w.text) };
+  const now = diskNow(), known = !!diskState.info;
+  // 아직 한 번도 읽지 못했으면 디스크 값은 비우고 known: false로 알린다. 버전 칸은 실행 중인 버전으로 두어 페이지가 다른 버전으로 보이지 않게 한다.
+  return { running: { version: RUNNING.version, commit: now.runningCommit, head: RUNNING.head }, disk: { version: known ? now.version : RUNNING.version, commit: now.commit, head: now.head, known },
+    checkedAt: diskState.at ? new Date(diskState.at).toISOString() : null,
+    restart: now.restart, auto: LOCAL ? null : autoRestartView(now), checkout: [...diskProblem(), ...checkoutWarnings(now).map(w => w.text)] };
 }
 const localUsage = require('./local-usage');
 // Claude 세션별 모델 ID (AP-74). 대화 기록 끝부분의 model 값만 읽고, 읽지 못하면 null이다.
@@ -1055,13 +1085,19 @@ function collectSources(st) {
       check: num(r && r.check), groups: num(r && r.groups), error: r && typeof r.error === 'string' ? r.error.slice(0, 120) : (status === 'error' ? '이유가 기록되지 않음' : '') };
   });
 }
-function startCollect() {
+let collectStarting = false;
+async function startCollect() {
+  if (collectStarting) return { started: false, reason: '인박스 세션을 시작하는 중입니다.' };
   if (syncPaused()) return { started: false, reason: '다른 기기가 사용 중이라 수집을 멈췄습니다.' };
   if (!NOTIFY) return { started: false, reason: '알림이 꺼져 있습니다.' };
   if (!integ.sourcesOn(ROOT).length) return { started: false, reason: '켜진 인박스 출처가 없습니다. 연동 설정에서 출처를 켜세요.' };
-  const r = spawnSync(process.execPath, [path.join(__dirname, 'collect.js'), 'start'], { encoding: 'utf8', windowsHide: true, timeout: 90000, env: process.env });
-  const out = `${r.stdout || ''}${r.stderr || ''}`.trim();
-  return r.status === 0 ? { started: true } : { started: false, reason: out.split('\n')[0] || '인박스 세션을 시작하지 못했습니다.' };
+  collectStarting = true; // AP-135: 시작하는 동안 자동 재시작과 두 번째 시작을 막는다
+  let r;
+  try { r = await runChild.start(process.execPath, [path.join(__dirname, 'collect.js'), 'start'], { timeout: 90000, env: process.env }).result; }
+  finally { collectStarting = false; }
+  if (r.timedOut) return { started: false, reason: '인박스 세션이 90초 안에 시작되지 않았습니다. 이미 열렸을 수 있으니 Orca 탭을 확인하세요.' };
+  const out = `${r.out}${r.err}`.trim();
+  return r.ok ? { started: true } : { started: false, reason: out.split('\n')[0] || '인박스 세션을 시작하지 못했습니다.' };
 }
 if (!LOCAL && COLLECT_AT.length) setInterval(() => {
   const n = new Date();
@@ -1069,7 +1105,7 @@ if (!LOCAL && COLLECT_AT.length) setInterval(() => {
   const now = hm(n), slot = `${today()} ${now}`;
   if (!COLLECT_AT.includes(now) || collectSlot === slot) return;
   collectSlot = slot;
-  try { startCollect(); } catch { /* 다음 시각에 다시 시도한다 */ }
+  startCollect().catch(() => { /* 다음 시각에 다시 시도한다 */ });
 }, 30000);
 
 // ---- CoS 대화 줄이기: 하루 한 번 정한 시각에 CoS 터미널에 /compact 를 보낸다 ----
@@ -1961,7 +1997,8 @@ async function stallCheck(s, ow, terms, items, now) {
 const CHECKOUT_PROJECT = 'ai-team-platform';
 const checkoutNotices = checkoutMod.createNotices();
 async function checkoutCheck(terms, items) {
-  const disk = diskNow(true);
+  let disk;
+  try { disk = await diskFresh(); } catch { return []; } // AP-135: git이 답하지 않으면 지난 알림 기록을 그대로 둔다.
   if (!disk.checkout) return []; // 읽지 못했으면 지난 기록을 그대로 둔다.
   const list = checkoutWarnings(disk);
   checkoutNotices.prune(list);
@@ -3131,7 +3168,7 @@ const shortHash = h => String(h || '').slice(0, 7);
 const autoMode = disk => (disk && disk.autoRestart === 'off' ? 'off' : 'on'); // config.json에 값이 없으면 켬(결정 2번)
 // 서버 내부 작업. 페이지의 "지금 재시작해도 되는가"(AP-67)와 자동 재시작이 같은 값을 쓴다.
 function serverJobs() {
-  let collect = false; try { collect = collectState().running; } catch { collect = null; }
+  let collect = false; try { collect = collectState().running || collectStarting; } catch { collect = null; }
   return { sync: syncing, shutdown: shutdown.running, team: teamModule.blocked(ROOT), digest: !!digestRun, tidy: tidyBusy, collect, prs: prBusy };
 }
 // 최근 2분 안에 바뀐 장부·보고서·결정 파일이 있는가. 폴더를 읽지 못하면 null(모름).
@@ -3168,17 +3205,21 @@ async function autoRestartTick() {
   if (LOCAL || auto.going || auto.checking) return;
   auto.checking = true;
   try { await checkAutoRestart(); }
-  finally { auto.checking = false; }
+  finally { auto.checking = false; auto.deciding = false; }
 }
 async function checkAutoRestart() {
+  if (autoMode(diskNow()) === 'off') return setAuto('off', [], Date.now());
+  // AP-135: git이 답하지 않으면 재시작하지 않는다. 옛 값으로 "재시작 필요 없음"이나 "안전"이라고 판정하지 않는다.
+  let disk;
+  try { disk = await diskFresh(); } catch { return setAuto('waiting', ['git이 답하지 않아 상태를 확인하지 못함'], Date.now()); }
   const now = Date.now();
-  const disk = diskNow(true);
   if (autoMode(disk) === 'off') return setAuto('off', [], now);
   if (RUNNING.git && !disk.head) return setAuto('waiting', ['Git 상태 모름'], now);
   // AP-97: 다른 브랜치, origin/main보다 뒤, 오래된 index.lock. 이 상태에서는 HEAD가 그대로라 재시작이 필요 없다고 판정되므로 그 앞에서 본다.
   const coWarn = checkoutWarnings(disk);
   if (coWarn.length) return setAuto('waiting', coWarn.map(w => w.text), now);
   if (!disk.restart) return setAuto('idle', [], now);
+  auto.deciding = true; // 여기부터 재시작을 준비한다. 업데이트 버튼은 이 구간에서만 막힌다(updater.busy).
   if (!RUNNING.git || !disk.git) return setAuto('manual', ['git 기록이 없는 사본이라 자동으로 재시작하지 않습니다.'], now);
   if (restartHelp.failedBefore(readFailed(), disk.head, disk.configHash)) return setAuto('failed', [`이 커밋(${shortHash(disk.head)})은 켜지지 않아 되돌렸습니다. 고친 커밋을 기다립니다.`], now);
   const reasons = [];
@@ -3238,9 +3279,15 @@ async function doAutoRestart(disk, now) {
     // 이미 이전 버전 폴더에서 실행 중이면(되돌린 서버) 그 폴더가 이전 버전이다.
     let prevDir = path.resolve(versionMod.CODE_DIR);
     if (prevDir.toLowerCase() === path.resolve(codeRoot).toLowerCase()) {
-      const a = restartHelp.archivePrev(codeRoot, RUNNING.head);
+      const a = await restartHelp.archivePrev(codeRoot, RUNNING.head);
       if (!a.ok) return fail(`이전 버전 폴더를 만들지 못했습니다. ${a.reason || ''}`.trim());
       prevDir = a.dir;
+      // AP-135: 폴더를 만드는 동안 요청을 계속 받았다. 그사이 저장, 새 워커, 새 커밋이 생겼는지 새 값으로 다시 본다.
+      const again = await diskFresh();
+      if (again.head !== disk.head || again.configHash !== disk.configHash || !again.restart || autoMode(again) === 'off' || !again.dirty || again.dirty.length || again.gitOp !== '' || checkoutWarnings(again).length)
+        return fail('재시작을 준비하는 동안 코드나 설정이 바뀌어 다시 확인합니다.');
+      const safety = restartMod.restartSafety(await autoSnapshot(Date.now(), true));
+      if (!safety.safe) return fail(safety.reasons.join(' · '));
     }
     saveServerState();
     const env = {};
@@ -3283,7 +3330,7 @@ const updateMod = require('./update');
 const updater = updateMod.createUpdater({
   enabled: installation && RUNNING.git, root: () => versionMod.watchRoot(), dataRoot: ROOT,
   safety: async fresh => restartNow(state(), fresh ? await freshOrcaWorkers() : orcaWorkerCache.data),
-  failed: () => readFailed(), busy: () => auto.going || auto.checking,
+  failed: () => readFailed(), busy: () => auto.going || !!auto.deciding,
 });
 function setUpdateCheck(mode) {
   const p = path.join(versionMod.watchRoot(), 'platform', 'config.json');
@@ -3292,7 +3339,6 @@ function setUpdateCheck(mode) {
   if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return [409, { error: 'config.json 형식이 틀립니다.' }];
   cfg.updateCheck = mode;
   const tmp = `${p}.tmp`; fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n', 'utf8'); fs.renameSync(tmp, p);
-  diskNow(true);
   return [200, updater.status()];
 }
 // POST /api/update. action: check(지금 확인), seen(팝업을 본 버전), on/off(확인 켜기·끄기), apply(업데이트, commit 필요).
@@ -3301,7 +3347,7 @@ async function updateAction(body) {
   if (a === 'check') return [200, await updater.check()];
   if (a === 'seen') return updater.markSeen(body.version);
   if (a === 'on' || a === 'off') return setUpdateCheck(a);
-  if (a === 'apply') { const out = await updater.apply(body.commit); diskNow(true); return out; }
+  if (a === 'apply') { const out = await updater.apply(body.commit); diskFresh().catch(() => {}); return out; }
   return [400, { error: 'action이 틀립니다.' }];
 }
 // 설정 > 버전과 재시작의 켜기/끄기. 실제 폴더의 platform/config.json의 autoRestart만 바꾼다. 이 값은 재시작 판정에서 빠진다.
@@ -3314,7 +3360,6 @@ function setAutoRestart(body) {
   if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return [409, { error: 'config.json 형식이 틀립니다.' }];
   cfg.autoRestart = mode;
   const tmp = `${p}.tmp`; fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n', 'utf8'); fs.renameSync(tmp, p);
-  diskNow(true);
   return [200, { ok: true, mode }];
 }
 function dismissRestartFailed() {
@@ -3327,20 +3372,30 @@ function dismissRestartFailed() {
 // ---- 화면 확인 카드 (AP-66 4절) ----
 // 장부의 `- 화면 확인: <볼 것> (커밋 <해시>)` 줄을 모은다. 실행 중인 커밋에 들어간 줄만 보인다.
 // 자동 재시작이 꺼져 있으면 디스크 HEAD에만 들어간 줄도 "먼저 서버를 재시작하세요"와 함께 보인다.
-const ancestorCache = new Map();
-function isAncestor(commit, head) {
-  if (!head) return false;
+// 두 커밋의 관계는 바뀌지 않으므로 답(0, 1)은 계속 쓴다. 그 밖의 실패(없는 커밋 등)는 1분, 시간 초과는 10초 뒤에 다시 묻는다.
+const ancestorCache = new Map(); // key → { v: true|false|null, until, busy }. null은 아직 모름이다.
+function askAncestor(commit, head) {
   const key = `${commit}:${head}`;
-  if (ancestorCache.has(key)) return ancestorCache.get(key);
-  const r = spawnSync('git', ['-C', versionMod.watchRoot(), 'merge-base', '--is-ancestor', commit, head], { windowsHide: true, timeout: 5000 });
-  const v = r.status === 0;
-  if (r.status === 0 || r.status === 1) { if (ancestorCache.size > 500) ancestorCache.clear(); ancestorCache.set(key, v); }
-  return v;
+  let c = ancestorCache.get(key);
+  if (!c) {
+    if (ancestorCache.size > 500) ancestorCache.clear();
+    ancestorCache.set(key, c = { v: null, until: 0, busy: null });
+  }
+  if (!c.busy && Date.now() >= c.until) {
+    c.busy = runChild.readGit(versionMod.watchRoot(), ['merge-base', '--is-ancestor', commit, head])
+      .then(r => { c.v = r.status === 0; c.until = r.status === 0 || r.status === 1 ? Infinity : Date.now() + 60000; },
+        () => { c.v = null; c.until = Date.now() + 10000; })
+      .then(() => { c.busy = null; });
+  }
+  return c;
 }
+// AP-135: 기다리지 않는다. 모르면 null이고, 뒤에서 읽은 값을 다음 요청이 받는다.
+function isAncestor(commit, head) { return head ? askAncestor(commit, head).v : false; }
 function screenChecks(projects) {
   const disk = diskNow();
   const off = autoMode(disk) === 'off';
   const items = [];
+  let unknown = 0; // 실행 중인 커밋에 들어갔는지 아직 모르는 줄
   for (const p of projects || []) {
     if (!NAME_RE.test(p.name || '')) continue;
     let text = '';
@@ -3348,15 +3403,25 @@ function screenChecks(projects) {
     for (const l of restartHelp.screenLines(text)) {
       if (doneTexts(l.task).has(`화면 확인: ${l.what}`)) continue;
       const live = isAncestor(l.commit, RUNNING.head);
-      if (live || (off && isAncestor(l.commit, disk.head))) items.push({ project: p.name, task: l.task, what: l.what, commit: shortHash(l.commit), live });
+      if (live === null) { unknown++; continue; }
+      const onDisk = !live && off && isAncestor(l.commit, disk.head);
+      if (onDisk === null) { unknown++; continue; }
+      if (live || onDisk) items.push({ project: p.name, task: l.task, what: l.what, commit: shortHash(l.commit), live });
       if (items.length >= 50) break;
     }
   }
-  return { items, restartFirst: items.some(x => !x.live) };
+  return { items, restartFirst: items.some(x => !x.live), unknown };
 }
 // 완료 한 번으로 각 작업의 user-done.md에 한 줄씩 쓰고 각 PM에 알린다(지금의 User done 규칙).
 async function screenChecksDone() {
-  const list = screenChecks(state().projects).items.filter(x => x.live);
+  // AP-135: 모르는 줄을 빼고 처리하지 않는다. 읽는 중인 확인을 기다리고, 그래도 모르면 거절한다.
+  let checks = screenChecks(state().projects);
+  if (checks.unknown) {
+    await Promise.all([...ancestorCache.values()].map(c => c.busy));
+    checks = screenChecks(state().projects);
+  }
+  if (checks.unknown) return [503, { error: 'git이 답하지 않아 화면 확인 목록을 읽지 못했습니다. 잠시 뒤 다시 누르세요.' }];
+  const list = checks.items.filter(x => x.live);
   if (!list.length) return [409, { error: '확인할 화면이 없습니다. PM이 이미 지웠을 수 있습니다.' }];
   const results = [];
   for (const x of list) {
@@ -3551,7 +3616,7 @@ async function handlePage(req,res) {
         if (LOCAL || ROOT !== path.resolve(__dirname,'..')) return send(res,403,{error:'forbidden'});
         // AP-91: Windows 확인은 PowerShell을 실행하므로 비동기로 읽어 서버가 멈추지 않게 한다(D310).
         try { return send(res,200,{entries:await require('./workspaces').listAsync()}); }
-        catch { return send(res,409,{error:'작업 공간 목록을 읽을 수 없습니다.'}); }
+        catch(e) { return send(res,e.status===503?503:409,{error:'작업 공간 목록을 읽을 수 없습니다.'}); }
       }
       try {
         if (teamModule.blocked(ROOT)) return send(res,409,{error:'팀 변경 또는 복구 확인 중입니다. PM에게 확인하세요.'});
@@ -3587,7 +3652,11 @@ async function handlePage(req,res) {
     }
     if (req.method === 'GET' && url.pathname === '/api/load') return send(res, 200, { cpu: loadNow, ...(LOCAL && { localProfile:true }) });
     if (req.method === 'GET' && url.pathname === '/api/restart-safety') return send(res, 200, restartNow(state(), await freshOrcaWorkers()) || { safe: false, reasons: ['계산 실패'] }); // AP-67: Orca를 새로 읽는다
-    if (req.method === 'GET' && url.pathname === '/api/version') return send(res, 200, versionState());
+    if (req.method === 'GET' && url.pathname === '/api/version') {
+      // git을 쓰지 않는 사본(로컬 프로필)은 읽기가 곧바로 끝난다. 첫 요청만 한 차례 양보하고, git은 기다리지 않는다.
+      if (!diskState.info) { diskNow(); await new Promise(r => setImmediate(r)); }
+      return send(res, 200, versionState());
+    }
     if (req.method === 'POST' && ['/api/page/editing', '/api/auto-restart', '/api/restart-failed/dismiss', '/api/screen-check/done'].includes(url.pathname)) { // AP-66
       const [bad, body] = await readWriteBody(req, 1000);
       if (bad) return send(res, bad, body);
@@ -3710,7 +3779,7 @@ async function handlePage(req,res) {
       if ((prAct || skip) && !featureOn('prRequest')) return send(res, 409, { error: '코드 저장소 연동이 "없음"이라 PR 요청을 받지 않습니다.' });
       if (ask) { const [code, out] = await newRequest(body); return send(res, code, out); }
       if (draftDo) { const [code, out] = draftDo === 'approve' ? await approveDraft(body) : dropDraft(body); return send(res, code, out); }
-      if (collect) return send(res, 200, startCollect());
+      if (collect) return send(res, 200, await startCollect());
       if (todo) { const [code, out] = await todoDone(body); return send(res, code, out); }
       if (todoQ) { const [code, out] = await todoAsk(body); return send(res, code, out); }
       if (stopped) { const [code, out] = await workerStopped(body); return send(res, code, out); }
@@ -3759,6 +3828,7 @@ if(pageServer) pageServer.listen(PORT, '127.0.0.1', () => {
     try { syncFlush(); } catch (e) { console.error('동기화 기록 옮기기 실패:', e.message); }
     syncSvc.tick().then(() => { try { syncFlush(); } catch { /* 다음 점검에 옮긴다. */ } syncPaused(); }).catch(e => console.error('주기 동기화 실패:', e.message));
   };
+  diskNow(); // 첫 요청 전에 디스크 버전을 읽기 시작한다
   tick(); setInterval(tick, 30000);
   if (SWEEP_MS) { setTimeout(() => checkPrs().catch(() => {}), 1000); setInterval(() => checkPrs().catch(() => {}), SWEEP_MS); }
   if (SWEEP_MS) { setTimeout(() => sweep().catch(() => {}), 15000); setInterval(() => sweep().catch(() => {}), SWEEP_MS); }
