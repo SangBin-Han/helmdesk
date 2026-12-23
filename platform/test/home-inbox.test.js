@@ -1,7 +1,8 @@
 'use strict';
 const test=require('node:test');
 const assert=require('node:assert/strict');
-const html=require('node:fs').readFileSync(require.resolve('../index.html'),'utf8');
+// AP-125: Windows checkout은 CRLF라서 아래 \n 표시와 맞도록 줄 끝을 맞춘다.
+const html=require('node:fs').readFileSync(require.resolve('../index.html'),'utf8').replace(/\r\n/g,'\n');
 function part(a,b) {
   const start=html.indexOf(a),end=html.indexOf(b,start);
   assert.ok(start>=0 && end>start);

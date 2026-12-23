@@ -67,10 +67,6 @@ function boot() {
         held=()=>send(m);
         return process.send({waiting:true});
       }
-      if(fault==='delay' && m.call.method==='POST') {
-        process.send({waiting:true});
-        return setTimeout(()=>send(m),300);
-      }
       if(fault==='timeout') return;
       return send(m);
     };
@@ -82,7 +78,11 @@ function boot() {
   process.once('disconnect',()=>process.exit());
 }
 async function lab(base) {
-  const home=path.join(base,'home');fs.mkdirSync(home,{mode:0o700,recursive:true});
+  const home=path.join(base,'home');
+  // AP-125: Windows의 임시 폴더는 다른 SID에 준 삭제 권한을 상속할 수 있어 제품의 홈 폴더 확인이 거부한다.
+  // POSIX의 0o700처럼 현재 사용자·SYSTEM·Administrators만 쓰는 보호 ACL로 만든다.
+  if(process.platform==='win32') require('../win-acl').inspectSync([home],{create:[home]});
+  else fs.mkdirSync(home,{mode:0o700,recursive:true});
   const probe=require('node:net').createServer().listen(0,'127.0.0.1');
   await once(probe,'listening');
   const port=probe.address().port;
@@ -118,7 +118,8 @@ async function lab(base) {
 if(process.argv[2]==='heartbeat') {
   let tick=0;
   process.on('disconnect',()=>process.exit());
-  setInterval(()=>process.send({tick:++tick,id:process.pid,root:process.cwd()}),25);
+  // AP-125: 부모가 연결을 끊는 순간의 전송 실패(EPIPE)는 무시한다. 곧 disconnect로 끝난다.
+  setInterval(()=>process.send({tick:++tick,id:process.pid,root:process.cwd()},()=>{}),25);
 } else if(process.argv[2]==='boot') boot();
 else if(process.argv[2]==='browser') {
   lab(fs.realpathSync(process.argv[3])).then(({url,child})=>{
@@ -145,9 +146,20 @@ test('managed transport matrix',()=>{
 test('managed sessions',async t=>{
   const base=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'switch-')));
   const {child,A,B,C,home,children,url}=await lab(base);
-  t.after(async()=>{child.disconnect();await once(child,'exit');fs.rmSync(base,{recursive:true,force:true});});
+  // AP-125: 폴더를 지우기 전에 모든 프로세스가 끝나기를 기다린다. Windows에서는 cwd로 쓰는 폴더를 지울 수 없고,
+  // 정리 하나가 실패하면 남은 프로세스 때문에 시험이 끝나지 않는다.
+  const owned=[child];
+  t.after(async()=>{
+    await Promise.all(owned.map(p=>{
+      if(p.exitCode!==null || p.signalCode!==null) return;
+      const exit=once(p,'exit');
+      if(p.connected) p.disconnect(); else p.kill();
+      return exit;
+    }));
+    fs.rmSync(base,{recursive:true,force:true,maxRetries:20,retryDelay:100});
+  });
   const worker=fork(__filename,['heartbeat'],{cwd:A,env:isolatedEnv(home),execArgv:[]});
-  t.after(()=>worker.disconnect());
+  owned.push(worker);
   const [initial]=await once(worker,'message');
   const continuity=async()=>{
     const [m]=await once(worker,'message');
@@ -286,7 +298,7 @@ test('managed sessions',async t=>{
   const cliPort=b.row.port;
   const standalone=require('node:child_process').spawn(process.execPath,['platform/start.js','--local'],{
     cwd:A,env:isolatedEnv(home,{AI_TEAM_ROOT:B}),stdio:['ignore','pipe','ignore']});
-  t.after(()=>standalone.kill());
+  owned.push(standalone);
   await once(standalone.stdout,'data');
   const cliURL='http://127.0.0.1:'+cliPort;
   const prefix=(await (await fetch(cliURL)).text()).match(/data-local="([^"]+)"/)[1];
@@ -359,11 +371,13 @@ test('managed sessions',async t=>{
   assert.equal((await post('status',expired)).code,403);
   await fault(null,121000);assert.equal((await post('status',expired,a)).code,403);
   const latest=(await data('state',{},null,second)).value.tabs;
-  await fault('delay');
+  // AP-125: 300ms 지연 대신 전환 요청이 끝날 때까지 저장을 붙잡아 순서를 고정한다.
+  await fault('hold');
   const paused=once(child,'message');
   const saving=data('settings/tabs',{},{baseRevision:latest.revision,start:'mine',saveId:uuid()},second);
   assert.ok((await paused)[0].waiting);
   await switchRequest(second,c.row.id);
+  await fault('resume');
   const updated=await saving;assert.equal(updated.code,200);
   assert.notEqual(latest.revision,updated.value.tabs.revision);
   await fault();
@@ -377,12 +391,18 @@ test('managed sessions',async t=>{
   const [res]=await response;res.resume();assert.equal(res.statusCode,200);
   assert.equal(fs.existsSync(path.join(A,'settings/tabs.json')),false);
   assert.equal(fs.existsSync(path.join(C,'settings/tabs.json')),false);
+  // AP-125: Windows에서 심볼릭 링크 권한이 없으면(EPERM) 하드 링크로 같은 거부를 확인한다. 자식은 둘 다 막는다.
+  const linkOut=file=>{
+    const target=path.join(A,'projects.md');
+    try { fs.symlinkSync(target,file); }
+    catch(e) { if(process.platform!=='win32' || e.code!=='EPERM') throw e; fs.linkSync(target,file); }
+  };
   const doc=path.join(B,'runs/MC-1/report.md');
-  fs.renameSync(doc,doc+'.old');fs.symlinkSync(path.join(A,'projects.md'),doc);
+  fs.renameSync(doc,doc+'.old');linkOut(doc);
   assert.equal((await data('doc',{path:'runs/MC-1/report.md'},null,second)).code,409);
   fs.unlinkSync(doc);fs.renameSync(doc+'.old',doc);
   const tabs=path.join(B,'settings/tabs.json');
-  fs.renameSync(tabs,tabs+'.old');fs.symlinkSync(path.join(A,'projects.md'),tabs);
+  fs.renameSync(tabs,tabs+'.old');linkOut(tabs);
   assert.equal((await data('settings/tabs',{},{...save,saveId:uuid()},second)).code,409);
   fs.unlinkSync(tabs);fs.renameSync(tabs+'.old',tabs);
   fs.renameSync(C,C+'.missing');
@@ -395,11 +415,12 @@ test('managed sessions',async t=>{
   const held=once(child,'message');
   const pendingSave=data('settings/tabs',{},admitted,second);
   assert.ok((await held)[0].waiting);
+  const admittedAt=Date.now();
   const cli=require('node:child_process').spawnSync(process.execPath,['-e',`
     const w=require('./platform/workspaces').forTest;
     w.update(w.read()[0],true);
   `],{cwd:A,env:isolatedEnv(home)});
-  assert.equal(cli.status,0);assert.equal((await list(second)).code,409);await check('A');
+  assert.equal(cli.status,0,String(cli.stderr||cli.error));assert.equal((await list(second)).code,409);await check('A');
   assert.notEqual(JSON.parse(fs.readFileSync(tabs)).saveId,admitted.saveId);
   assert.deepEqual(await receipt(admitted.saveId),{code:200,state:'pending'});
   await fault('resume');
@@ -415,7 +436,8 @@ test('managed sessions',async t=>{
   assert.deepEqual(await receipt(admitted.saveId),delivered);
   for(const root of [A,C]) assert.ok(!fs.existsSync(path.join(root,'settings/tabs.json')));
   await continuity();
-  await fault(null,115000);
+  // AP-125: 접수 뒤 실제로 지난 시간을 빼서, 느린 PC에서도 만료(120초) 직전과 직후를 확인한다.
+  await fault(null,115000-(Date.now()-admittedAt));
   assert.deepEqual(await receipt(admitted.saveId),delivered);
   await fault(null,5001);
   assert.equal((await receipt(admitted.saveId)).code,403);
@@ -460,7 +482,7 @@ test('managed sessions',async t=>{
     const plan=w.web.propose(db,{op:'add',name:'',root:process.argv[1],id:null},require('crypto').randomUUID());
     w.forTest.update(plan.row,false,()=>{},db.version);
   `,B],{cwd:A,env:isolatedEnv(home)});
-  assert.equal(concurrent.status,0);
+  assert.equal(concurrent.status,0,String(concurrent.stderr||concurrent.error));
   assert.equal((await apply(pendingAdd)).code,409);
   assert.notEqual((await list()).version,wasActive);
   const registered=JSON.parse(pair()[0]).entries[0];
