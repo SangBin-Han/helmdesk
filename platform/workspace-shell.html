@@ -1,0 +1,488 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HelmDesk</title>
+<style>
+:root{color-scheme:light dark;font:15px/1.5 system-ui,sans-serif;--edge:light-dark(#d4dce6,#394658);--ink:light-dark(#075c60,#80dedb)}
+*{box-sizing:border-box}body{margin:0;display:flex;flex-direction:column;height:100dvh;background:light-dark(#f6f8fb,#101621)}
+header,.row{display:flex;gap:6px;align-items:center;padding:6px 10px;border-bottom:1px solid var(--edge)}
+button,input{font:inherit;border-radius:9px;color:inherit;border:1px solid var(--edge);background:Canvas;padding:7px 10px;overflow-wrap:anywhere}
+button{cursor:pointer}button:hover,button[aria-current]{border-color:var(--ink);color:var(--ink)}
+button:disabled{cursor:default;opacity:.55}#badge{font-weight:650;color:var(--ink);max-width:70%;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+#badge:after{content:' ⌄'}small,#status,#notice{font-size:13px}iframe{width:100%;flex:1;border:0;min-height:0}
+dialog{background:Canvas;border:1px solid var(--edge);border-radius:18px;width:min(480px,96vw);padding:18px;overflow-wrap:anywhere}
+dialog::backdrop{background:#0b182c70}h2{font-size:18px;margin:0 0 12px}.row{padding:10px 0}.row button:first-child{flex:1;text-align:left;min-width:0}
+label{display:block;margin:12px 0}input:not([type=checkbox]){display:block;width:100%}section>button,dialog>button{margin:10px 5px 0 0}
+.primary{background:#10696c;color:white}button.primary:hover{color:white}#error{color:light-dark(#a32913,#ffa588)}
+#offline{padding:12px}p{white-space:pre-line}#status,#notice{overflow-wrap:anywhere}
+</style>
+<header><button id="badge" aria-haspopup="dialog">작업 공간</button><span id="status" role="status">연결 중…</span><span id="notice" role="status"></span><small id="wait" role="status"></small></header>
+<div id="offline" hidden>연결이 끊겼습니다. 작성 중인 내용은 이 탭에 남아 있습니다.
+<p id="why"></p><p id="save-result" role="status"></p><button id="view">입력 확인</button><button id="discard">입력 취소 후 다시 연결</button></div>
+<dialog aria-labelledby="title"><h2 id="title">작업 공간</h2><section></section><p id="error" role="alert"></p><button id="cancel">닫기</button></dialog>
+<script>
+'use strict';
+/*ROUTES*/
+const boot=/*BOOT*/;
+const $=s=>document.querySelector(s),menu=$('dialog'),panel=$('section'),badge=$('#badge'),statusLine=$('#status');
+const uuid=()=>crypto.randomUUID();
+let auth,model,view,busy=false,lost=false,editing=false,serial=0;
+function node(tag,text) {
+  const n=document.createElement(tag); n.textContent=text; return n;
+}
+function button(text,action,primary=false) {
+  const n=node('button',text);
+  if(primary) n.className='primary';
+  n.onclick=()=>perform(action);
+  return n;
+}
+// AP-130: 본문은 새 탭을 열 수 없으므로 셸이 주소를 검사하고 대신 연다. 열 수 없는 주소면 null을 반환한다.
+// new URL은 틀린 주소를 고쳐서 읽으므로 받은 글자를 먼저 검사한다.
+const LINK_MAX=2048; // 글자 수
+const LINK_RAW=/^https?:\/\/(?!\/)[^\s\\\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+$/i;
+// 이 PC를 가리키는 호스트. new URL이 127.1, 0x7f000001 같은 표기를 이미 네 자리 주소로 바꾼 뒤에 본다.
+const LOOPBACK=/^(?:(?:.+\.)?localhost\.?|127(?:\.\d+){3}|0\.0\.0\.0|\[::1?\]|\[::ffff:(?:7f[0-9a-f]{2}:[0-9a-f]{1,4}|0:0)\])$/;
+const portOf=u=>u.port||(u.protocol==='https:'?'443':'80');
+function linkAddress(raw) {
+  if(typeof raw!=='string' || raw.length>LINK_MAX || !LINK_RAW.test(raw)) return null;
+  let u;
+  try { u=new URL(raw); } catch { return null; }
+  if(!['http:','https:'].includes(u.protocol) || u.username || u.password || u.href.length>LINK_MAX) return null;
+  // 상황판 자신의 주소는 열지 않는다. 서버는 localhost와 127.0.0.1을 모두 받는다.
+  return LOOPBACK.test(u.hostname) && portOf(u)===portOf(location)?null:u.href;
+}
+// 한 번 누를 때 탭이 여러 개 열리지 않게 한다. 공간을 바꿔도 이어지도록 mount() 밖에 둔다.
+const LINK_GAP=1000; // ms
+let linkAt=-Infinity,noticeTimer;
+function notice(text) {
+  clearTimeout(noticeTimer);
+  $('#notice').textContent=text;
+  noticeTimer=setTimeout(()=>{$('#notice').textContent='';},5000);
+}
+// 사용자가 눌렀다는 상태는 본문의 메시지보다 늦게 도착할 수 있다(Orca에서 확인). 없으면 0.3초까지 기다린다.
+// 기다리는 동안 공간이 바뀌거나 연결이 끊길 수 있으므로 live()로 다시 확인한다.
+async function openLink(raw,live) {
+  const href=linkAddress(raw),pressed=()=>navigator.userActivation?.isActive;
+  if(!href) return notice('열 수 없는 주소입니다.');
+  for(let i=0;i<6 && !pressed();i++) await new Promise(resolve=>setTimeout(resolve,50));
+  if(!live() || performance.now()-linkAt<LINK_GAP) return;
+  if(!pressed()) return notice('링크를 다시 눌러 주세요.');
+  linkAt=performance.now();
+  window.open(href,'_blank','noopener,noreferrer');
+}
+// AP-137: 짧은 실패(시간 초과, 연결 실패, 5xx)로는 끝내지 않는다. 다시 연결하는 동안 본문은 두고 쓰기만 막는다.
+const RETRY_MAX=30000,RETRY_LIMIT=300000; // ms. 한도는 서버의 세션 수명(5분)과 같다.
+const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const clock=()=>new Date().toTimeString().slice(0,8);
+let since=0,concealed=null,wake=[]; // since: 응답이 끊긴 시각. 0이면 연결된 상태다.
+const reads=new Map();
+function waiting(e) {
+  if(lost) return;
+  since||=performance.now();
+  $('#wait').textContent='다시 연결하는 중 · '+e.kind+' '+clock();
+}
+function known() {
+  if(!since||concealed) return;
+  since=0;
+  $('#wait').textContent='';
+  for(const go of wake.splice(0)) go();
+}
+// 서버는 접근 확인이 시간 안에 끝나지 않아도 409를 보낸다. 본문을 바로 가리고 한 번만 더 확인한다.
+function conceal() {
+  waiting({kind:'접근 권한 확인'});
+  if(view&&!concealed) { concealed={frame:view.frame,hidden:view.frame.hidden}; view.frame.hidden=true; }
+}
+function reveal() {
+  if(concealed) { concealed.frame.hidden=concealed.hidden; concealed=null; }
+  known();
+}
+// 여러 번 보내도 결과가 같은 요청만 쓴다. live()가 거짓이 되면 그만둔다.
+async function steady(action,body={},live=()=>!lost) {
+  for(let n=0,checked=false;;n++) {
+    const seen=concealed; // 가리기 전에 보낸 요청의 성공으로는 다시 보이지 않는다.
+    try {
+      const out=await api(action,body,false,n);
+      if(action==='list'&&live()&&seen===concealed) reveal();
+      return out;
+    } catch(e) {
+      if(!live()) throw e;
+      if(action==='list'&&e.code===409&&!checked) { checked=true; n--; conceal(); continue; }
+      if(!e.temporary) throw e;
+      waiting(e);
+      if(performance.now()-since>=RETRY_LIMIT) throw e;
+      await sleep(Math.min(1000*2**n,RETRY_MAX));
+      if(!live()) throw e;
+    }
+  }
+}
+// 본문의 조회. 응답이 끊기면 연결된 뒤 다시 보낸다(3번까지). 기다리는 동안 같은 조회는 하나로 합친다.
+async function readAgain(call) {
+  for(let n=1;;n++) {
+    if(since) await new Promise(resolve=>wake.push(resolve));
+    try { return await api('data',call); }
+    catch(e) { if(!e.temporary||lost||n===3) throw e; waiting(e); poll(); }
+  }
+}
+async function readData(call) {
+  if(!since) {
+    try { return await api('data',call); }
+    catch(e) { if(!e.temporary||lost) throw e; waiting(e); poll(); }
+  }
+  const key=JSON.stringify(call);
+  if(!reads.has(key)) reads.set(key,readAgain(call).finally(()=>reads.delete(key)));
+  return reads.get(key);
+}
+function reason(e) {
+  if(e?.temporary) return e.kind+' 상태가 5분 넘게 이어졌습니다. 상황판 서버가 켜져 있는지 확인하세요.';
+  if(e?.code===403) return '접속이 끝났습니다. 서버가 다시 시작됐거나, 탭이 5분 넘게 멈췄거나, 접근 권한이 바뀌었습니다.';
+  if(e?.code===409) return '작업 공간, 접근 권한 또는 접속 정보가 바뀌었습니다.';
+  return e?.message||'연결 상태를 확인할 수 없습니다.';
+}
+function offline(e) {
+  if(!lost) $('#why').textContent='이유: '+reason(e)+' ('+[e?.action,e?.code,clock()].filter(Boolean).join(' · ')+')\n필요한 입력을 복사한 뒤 다시 연결하세요.';
+  lost=true;
+  $('#wait').textContent='';
+  badge.disabled=true;
+  if(view) { view.frame.hidden=true; view.post({type:'offline'}); }
+  $('#view').disabled=!view?.sealed;
+  $('#offline').hidden=false;
+  statusLine.textContent='연결 중단';
+  if(menu.open) { $('#error').textContent='입력을 확인한 뒤 취소해 주세요.'; panel.querySelectorAll('button').forEach(b=>b.disabled=true); }
+}
+$('#view').onclick=()=>{ if(view?.sealed){ view.frame.hidden=false; view.frame.focus(); view.post({type:'focus'}); } };
+$('#discard').onclick=()=>{ if(confirm('이 탭의 미저장 입력을 지우고 다시 연결할까요?')) { discarding=true;location.reload(); } };
+async function api(action,body={},trusted=false,tries=0) {
+  const a=auth;
+  const headers={'Content-Type':'application/json','X-Decision-Page':'1'};
+  if(a) {
+    headers['X-Workspace']=a.doc;
+    if(action==='status') headers['X-Recovery']=a.recovery;
+    else Object.assign(headers,{'X-Generation':String(a.generation),'X-Access':a.secret});
+    if(action==='receipt') headers['X-Run']=a.run;
+    if(action==='data') Object.assign(headers,{'X-Run':a.run,'X-Write':body.method==='POST'?'1':'0'});
+    if(trusted) headers['X-Trust']='confirmed';
+  }
+  const limit=action==='data'?90000:action==='bootstrap'?60000:Math.min(15000*2**tries,60000);
+  const fail=kind=>Object.assign(Error('서버가 응답하지 않습니다. 잠시 뒤 다시 시도하세요.'),{temporary:true,kind,action});
+  let res,out,failed;
+  try {
+    res=await fetch('/api/workspaces/'+action,{method:'POST',headers,body:JSON.stringify(body),
+      keepalive:action==='release',redirect:'error',credentials:'omit',cache:'no-store',signal:AbortSignal.timeout(limit)});
+    if(res.status>=500) failed=fail('서버 오류 '+res.status);
+    else out=await res.json();
+  } catch(e) { failed=fail(e?.name==='TimeoutError'?'응답 없음':'연결 실패'); }
+  if(a!==auth || (lost && action!=='receipt')) throw Error('연결이 바뀌었습니다.');
+  if(failed) throw failed;
+  known();
+  if(!res.ok) throw Object.assign(Error(res.status===423?'사용 중인 공간입니다. 다른 공간으로 먼저 전환하세요.':'폴더와 권한, 중복 이름, 목록 변경을 확인하세요.'),{code:res.status,action});
+  return out;
+}
+async function perform(action) {
+  if(busy||lost) return;
+  if(since) { $('#error').textContent='서버에 다시 연결하는 중입니다. 연결된 뒤 다시 누르세요.'; return; }
+  busy=true; serial++;
+  panel.inert=true; badge.disabled=true; $('#error').textContent='';
+  try { await action(); }
+  catch(e) {
+    if(menu.open) $('#error').textContent=e.message;
+    else statusLine.textContent=e.message;
+  } finally { busy=false; panel.inert=false; badge.disabled=lost; if(!menu.open && !lost && !view?.returnFocus) badge.focus(); if(view) view.returnFocus=false; }
+}
+function closeMenu() {
+  menu.close(); panel.replaceChildren(); editing=false; badge.focus();
+}
+$('#cancel').onclick=()=>{ if(!busy) closeMenu(); };
+menu.oncancel=e=>{ e.preventDefault(); if(!busy) closeMenu(); };
+function render() {
+  editing=false;
+  $('#title').textContent='작업 공간';
+  $('#cancel').textContent='닫기';
+  panel.replaceChildren();
+  for(const row of model.rows) {
+    const line=node('div',''); line.className='row';
+    const select=button(row.name,()=>preview('select',row.id));
+    select.disabled=!row.available || row.id===model.selected;
+    if(row.id===model.selected) select.setAttribute('aria-current','true');
+    line.append(select,button('수정',()=>edit(row)),button('등록 해제',()=>preview('remove',row.id)));
+    panel.append(line);
+  }
+  if(model.rows.some(r=>!r.available)) panel.append(node('p','이름이나 경로가 겹칩니다. 수정 또는 등록 해제 후 선택하세요.'));
+  panel.append(button('+ 작업 공간 추가',()=>edit(),true));
+  if(model.selected) panel.append(button('빈 화면으로 이동',()=>preview('select',null)));
+  if(model.restore) panel.append(button('설치 공간 복원',()=>edit(null,true)));
+  if(!menu.open) menu.showModal();
+  requestAnimationFrame(()=>panel.querySelector('button:enabled')?.focus());
+}
+function update(next) {
+  model=next;
+  const row=model.rows.find(x=>x.id===model.selected);
+  badge.textContent=row?.name||'작업 공간';
+  statusLine.textContent=row?(row.id==='installation'?'':'조회 · 탭 설정만 저장 가능'):'공간을 선택하세요.';
+}
+badge.onclick=()=>perform(async()=>{update(await api('list'));render();});
+async function edit(row,restore=false) {
+  const detail=row?await api('detail',{id:row.id}):null;
+  if(detail && detail.version!==model.version) throw Error('목록을 다시 열어 주세요.');
+  editing=true;
+  $('#title').textContent=restore?'설치 공간 복원':row?'작업 공간 수정':'작업 공간 추가';
+  $('#cancel').textContent='취소';
+  const name=node('input',''),root=node('input','');
+  const field=(title,input,value)=>{const label=node('label',title);input.value=value||'';label.append(input);return label;};
+  panel.replaceChildren(field('이름 (비우면 폴더 이름)',name,detail?.name));
+  if(!restore) panel.append(field('폴더 절대 경로',root,detail?.root));
+  panel.append(button('내용 확인',()=>preview(restore?'restore':row?'edit':'add',row?.id??null,name.value,root.value),true));
+  queueMicrotask(()=>requestAnimationFrame(()=>name.focus()));
+}
+async function preview(op,id,name='',root='') {
+  const version=model.version;
+  const fields=[...panel.querySelectorAll('input,button')];
+  const back=()=>{
+    panel.querySelector('.preview')?.remove();
+    if(!editing) return render();
+    fields.forEach(x=>x.disabled=false);
+    $('#title').textContent='작업 공간 정보';
+    fields[0]?.focus();
+  };
+  const p=await (opening?steady:api)('preview',{version,input:{op,id,name,root}});
+  if(op==='select' && (!p.row || p.row.id==='installation')) return switchTo(p.ticket,id,version,false);
+  const proof=p.proof,restricted=proof?.rights==='read-tabs';
+  $('#title').textContent=({select:'작업 공간 전환',edit:'수정 확인',add:'등록 확인',remove:'등록 해제',restore:'설치 공간 복원'})[op];
+  $('#cancel').textContent='취소';
+  panel.querySelector('.preview')?.remove();
+  const box=node('section',''); box.className='preview';
+  if(p.old && op!=='select') box.append(node('p','기존 연결 · '+p.old.name+'\n'+p.old.root+'\n폴더와 기록, 실행 중인 작업은 유지됩니다.'));
+  if(p.row) box.append(node('p',p.row.name+'\n'+p.row.root+'\n장치 '+p.row.dev+' · inode '+p.row.ino));
+  const trust=node('input',''); trust.type='checkbox';
+  if(restricted) {
+    box.append(node('p','포트 '+p.row.port+' · '+proof.mode+'\n오케스트레이터 / PM / 워커 / 수집기\n'+proof.roles.join(' / ')+'\n조회와 탭 설정 저장만 가능합니다. 자동화와 동기화는 꺼집니다.'));
+    const label=node('label','신뢰하는 폴더이며 자동 동기화를 사용하지 않습니다.'); label.prepend(trust); box.append(label);
+  } else if(p.row) box.append(node('p','설치 공간의 기존 실행 권한을 사용합니다.'));
+  const submit=button(({select:'전환',edit:'수정 저장',add:'등록',remove:'목록에서만 제거',restore:'복원'})[op],async()=>{
+    if(restricted&&!trust.checked) throw Error('폴더 신뢰 여부를 확인하세요.');
+    if(op==='select') return switchTo(p.ticket,id,version,restricted);
+    let next;
+    try { next=await api('apply',{ticket:p.ticket},restricted); }
+    catch(e) {
+      if(e.code===423 || e.code===403) { back(); throw e; }
+      try { next=await steady('list',{cancel:p.ticket}); }
+      catch(x) { offline(x); return; }
+      if(next.version!==p.expected) {
+        if(next.version!==version) {
+          $('#error').textContent='목록이 달라졌습니다. 입력을 확인하고 취소한 뒤 목록을 다시 여세요.';
+          box.querySelectorAll('button,input').forEach(x=>x.disabled=true);
+          return;
+        }
+        back();
+        throw Error('저장되지 않았습니다. 입력을 확인한 뒤 다시 시도하세요.');
+      }
+    }
+    update(next);closeMenu();render();
+  },true);
+  panel.querySelectorAll('input,button').forEach(x=>x.disabled=true);
+  box.append(submit,button('이전으로',back)); panel.append(box);
+  requestAnimationFrame(()=>(restricted?trust:submit).focus());
+}
+const validKey=k=>typeof k==='string' && /^(helmdesk\.(theme|brightness)|aiteam\.(prFolded|prGroupOpen|todoFolded|todoGroupOpen|graphFolded|todoShowDays|reportTlGroupOpen|reportTlGroupMore)|mc-collection:(personal|company)|mc\.result\..{1,240})$/.test(k);
+function mount() {
+  view?.port.close(); view?.frame.remove(); view=null;
+  if(!model.selected) { update(model); render(); return; }
+  const a=auth,local=model.selected!=='installation';
+  const prefix='mc:'+boot.namespace+':'+model.selected+':',values={};
+  try {
+    for(const k of Object.keys(localStorage)) if(k.startsWith(prefix) && validKey(k.slice(prefix.length))) values[k.slice(prefix.length)]=localStorage.getItem(k);
+    if(!local) values['mc-collection:personal']??=localStorage.getItem('mc-collection:personal');
+  } catch {}
+  const frame=node('iframe',''),{port1:port,port2}=new MessageChannel();
+  const current=()=>auth===a && !lost && view?.port===port;
+  const post=m=>port.postMessage({...m,generation:a.generation,run:a.run});
+  const v=view={port,frame,post,prefix,local};
+  frame.title='작업 공간 본문'; frame.setAttribute('sandbox','allow-scripts'); frame.hidden=true;
+  const config=JSON.stringify({generation:a.generation,run:a.run,local,values,initial:a.generation===1&&!local?location.hash.slice(1):''}).replaceAll('<','\\u003c');
+  const source=new TextDecoder().decode(Uint8Array.from(atob(boot.source),c=>c.charCodeAt(0)));
+  frame.srcdoc=source.replace('<head>',()=>'<head><meta http-equiv="Content-Security-Policy" content="connect-src \'none\'; frame-src \'none\'"><script>window.workspaceFrame='+config+';<\/script><style>#profile-kind{display:none!important}</style>');
+  frame.onload=()=>{ if(current()) frame.contentWindow.postMessage(a.run,'*',[port2]); };
+  port.onmessage=async({data:m})=>{
+    if(lost && m.type==='sealed' && view===v) { v.sealed=true; $('#view').disabled=false; return; }
+    if(!current() || m.generation!==a.generation || m.run!==a.run) return;
+    if(m.type==='ack' && v.lock?.request===m.request) return v.lock.resolve(m.clean===true);
+    if(v.lock) {
+      // If the frame refuses the lock, settle requests already in the channel.
+      if(m.type==='data'||m.type==='store'||m.type==='ready') v.lock.incoming.push(m);
+      return;
+    }
+    if(m.type==='refresh') {
+      if(!busy && !editing) statusLine.textContent='새 버전이 있습니다. 입력을 마치고 브라우저를 새로고침하세요.';
+      return;
+    }
+    if(m.type==='ready') { if(concealed) concealed.hidden=false; else frame.hidden=false; update(model); return; }
+    if(m.type==='open') return openLink(m.url,()=>current() && !v.lock);
+    if(m.type==='store' && validKey(m.key)) {
+      if(m.value===null) localStorage.removeItem(prefix+m.key);
+      else if(typeof m.value==='string' && m.value.length<100000) localStorage.setItem(prefix+m.key,m.value);
+    }
+    if(m.type!=='data') return;
+    const reply=result=>{
+      if(!current()) return;
+      const message={...result,id:m.id};
+      if(v.lock) v.lock.deferred.push(message); else post(message);
+    };
+    if(!allowed(m.call,local)) return reply({code:403,value:{error:'사용할 수 없는 기능입니다.'}});
+    const save=m.call.route==='settings/tabs';
+    // 이미 보낸 쓰기는 다시 보내지 않고, 상태를 모르는 동안 새 쓰기는 받지 않는다.
+    if(since && m.call.method!=='GET') return reply({code:423,value:{error:'서버에 다시 연결하는 중이라 보내지 않았습니다. 연결된 뒤 다시 누르세요.'}});
+    const outcome=$('#save-result');
+    if(save) outcome.textContent='탭 설정 저장 결과를 확인하고 있습니다.';
+    try {
+      const result=m.call.method==='GET'?await readData(m.call):await api('data',m.call);
+      if(!result.state) {
+        if(save) outcome.textContent='';
+        return reply(result);
+      }
+      showOutcome(result.state,{code:409,action:'data'});
+    } catch(e) {
+      const same=()=>auth===a && view===v && !lost;
+      if(save && auth===a && view===v) {
+        let state='unknown';
+        try { ({state}=await (e.temporary?steady('receipt',{saveId:m.call.body.saveId},same):api('receipt',{saveId:m.call.body.saveId}))); }
+        catch { if(e.code===403 || e.code===409) state='rejected'; }
+        if(auth!==a || view!==v) return;
+        // 응답만 놓쳤으면 본문이 설정을 다시 읽어 결과를 확인한다.
+        if(lost || !e.temporary && (state==='unknown' || state==='pending')) return showOutcome(state,e);
+        try { await steady('list',{},same); } catch(x) { return showOutcome(state,x); }
+        if(state==='rejected') { outcome.textContent=''; return reply({code:409,value:{}}); }
+        // Active registration: retain the frame's revision and content readback.
+        outcome.textContent='';
+      }
+      if(!current()) return;
+      reply({code:503,value:{error:e.temporary&&m.call.method!=='GET'?'응답을 받지 못했습니다. 이미 처리됐을 수 있으니 목록을 확인한 뒤 다시 보내세요.':'연결을 확인하세요.'}});
+      if(e.temporary) { waiting(e); poll(); }
+      else if(!busy) try { await steady('list',{},()=>current()&&!busy); } catch(x) { if(current()&&!busy) offline(x); }
+    }
+    function showOutcome(state,e) {
+      if(auth!==a || view!==v) return;
+      outcome.textContent=state==='committed'?'이 공간에 탭 설정을 저장했습니다.':
+        state==='rejected'?'탭 설정 저장이 거절됐습니다.':'탭 설정 저장 여부를 확인할 수 없습니다. 다시 보내지 않았습니다.';
+      if(!lost) offline(e);
+    }
+  };
+  document.body.append(frame);
+  setTimeout(()=>{if(current()&&frame.hidden) {update(model);statusLine.textContent='본문을 불러오는 중입니다. 서버 응답이 늦습니다.';}},15000);
+}
+// 전환 응답을 놓쳤을 때 결과를 확정한다. 전환은 다시 보내지 않는다. 기록이 없으면 표를 취소하고 한 번 더 확인하므로,
+// 늦게 도착한 전환은 이미 기록에 있거나 취소된 표 때문에 거절된다.
+async function settle(request,start,ticket) {
+  const from=performance.now();
+  for(let cancelled=false;;) {
+    let record;
+    try { record=await steady('status',{request,start}); }
+    catch(e) { if(e.code!==403) throw e; }
+    if(record && record.state!=='pending') return record;
+    if(!record) {
+      if(cancelled) return {state:'rejected'};
+      try { await steady('list',{cancel:ticket}); cancelled=true; continue; }
+      catch(e) { if(e.code!==409) throw e; } // 전환이 막 시작됐을 수 있다.
+    }
+    if(performance.now()-from>=120000) throw Error('전환 결과를 확인할 수 없습니다.');
+    await sleep(1000);
+  }
+}
+async function switchTo(ticket,target,version,trusted) {
+  if(editing) throw Error('변경을 저장하거나 취소하세요.');
+  const request=uuid(),next=uuid(),start=auth.generation;
+  closeMenu();
+  statusLine.textContent='전환 준비 중…';
+  function unlock() {
+    if(!view) return;
+    const {deferred,incoming}=view.lock;
+    view.lock=null;
+    view.post({type:'unlock'});
+    deferred.forEach(view.post);
+    for(const data of incoming) view.port.onmessage({data});
+  }
+  if(view) {
+    const clean=await new Promise(resolve=>{
+      view.lock={request,resolve,deferred:[],incoming:[]}; view.post({type:'lock',request});
+      setTimeout(()=>resolve(false),2000);
+    });
+    if(!clean) {view.returnFocus=true;unlock();throw Error('입력과 저장 상태를 확인하세요. 저장하거나 취소한 뒤 전환할 수 있습니다.');}
+  }
+  let record;
+  try { record=await api('switch',{ticket,request,next,version,target},trusted); }
+  catch(e) {
+    if(e.temporary) waiting(e);
+    try { record=await settle(request,start,ticket); }
+    catch(x) { offline(x);return; }
+  }
+  try {
+    if(record.state==='rejected') {update(await steady('list'));unlock();statusLine.textContent='전환하지 못했습니다. 기존 공간을 유지합니다.';return;}
+    if(record.state!=='committed' || record.generation!==start+1) return offline({code:409,action:'switch'});
+    auth={...auth,secret:next,generation:record.generation,run:record.run};
+    model=await steady('list');
+    if(model.selected!==target) return offline({code:409,action:'switch'});
+    mount();
+  } catch(e) { offline(e); }
+}
+addEventListener('storage',e=>{
+  if(!view||lost||view.lock||!e.key?.startsWith(view.prefix)) return;
+  const key=e.key.slice(view.prefix.length);
+  if(['helmdesk.theme','helmdesk.brightness'].includes(key)) view.post({type:'theme',key,value:e.newValue});
+});
+addEventListener('pageshow',e=>{if(e.persisted) offline(Error('뒤로 가기로 다시 연 화면입니다.'));});
+addEventListener('beforeunload',e=>{if((editing||lost)&&!discarding) e.preventDefault();});
+let discarding=false;
+addEventListener('pagehide',()=>{
+  if(auth) api('release').catch(()=>{});
+  if(view) view.frame.hidden=true;
+});
+let polling=false;
+async function poll() {
+  if(!auth||busy||lost||polling) return;
+  polling=true;
+  const n=++serial;
+  try {
+    const next=await steady('list',{},()=>n===serial&&!busy&&!lost);
+    if(n===serial && !busy && next.version!==model.version) {update(next);if(menu.open&&!editing&&!panel.querySelector('.preview')) render();}
+  } catch(e) {if(n===serial&&!busy) offline(e);}
+  finally { polling=false; }
+}
+setInterval(poll,5000);
+// 첫 요청이 늦게 처리되면 한 번만 쓰는 seed가 사라진다. 아직 입력이 없으므로 새로고침해 새 seed를 받는다.
+function reopen() {
+  try {
+    const n=Number(sessionStorage.getItem('helmdesk.reopen'))||0;
+    if(n>=3) return false;
+    sessionStorage.setItem('helmdesk.reopen',n+1);
+  } catch { return false; }
+  location.reload();
+  return true;
+}
+// 느린 서버는 첫 전환을 거절하거나 409를 보낸다. 본문이 아직 없으므로 몇 번 다시 연다.
+const OPEN_TRIES=5;
+let opening=true;
+async function openFirst() {
+  for(let n=1;;n++) {
+    try { await preview('select','installation'); }
+    catch(e) { if(e.code!==409 || n===OPEN_TRIES) throw e; }
+    if(view||lost) return;
+    if(n===OPEN_TRIES) return render();
+    statusLine.textContent='서버 응답이 늦어 다시 여는 중입니다…';
+    await sleep(1000*2**(n-1));
+    update(await steady('list'));
+  }
+}
+perform(async()=>{
+  try {
+    let first;
+    try { first=await steady('bootstrap',{seed:boot.seed}); }
+    catch(e) { if(e.code && reopen()) return; throw e; }
+    try { sessionStorage.removeItem('helmdesk.reopen'); } catch {}
+    const {menu:initial,...session}=first;
+    auth=session;update(initial);
+    if(model.rows.some(x=>x.id==='installation'&&x.available)) await openFirst();
+    else render();
+  } catch(e) {offline(e); if(!e.temporary) statusLine.textContent='목록을 열 수 없습니다. 설치 경로와 등록 파일을 확인하세요.';}
+  finally { opening=false; }
+});
+</script>
+</html>

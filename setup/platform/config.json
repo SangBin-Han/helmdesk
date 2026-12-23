@@ -1,0 +1,9 @@
+{
+  "agents": {
+    "orchestrator": "claude",
+    "pm": "claude",
+    "worker": "claude",
+    "collector": "claude"
+  },
+  "updateRemote": "https://github.com/SangBin-Han/helmdesk.git"
+}
