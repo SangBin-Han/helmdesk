@@ -31,7 +31,9 @@ function boot() {
     return listen.call(this,port,host,()=>process.send({port:this.address().port}));
   };
   cp.spawnSync=()=>({status:1,stdout:'',stderr:''});
-  cp.spawn=()=>{throw Error('external disabled');};
+  // AP-135: 접근 확인(win-acl.js)도 spawn을 쓴다. 그 PowerShell만 실행하고 나머지 외부 명령은 막는다.
+  const spawn=cp.spawn,acl=require(path.join(root,'platform/win-acl')).POWERSHELL;
+  cp.spawn=(bin,...rest)=>{if(bin===acl) return spawn(bin,...rest);throw Error('external disabled');};
   let fault,held,offset=0;
   const now=Date.now,rename=fs.renameSync;
   Date.now=()=>now()+offset;

@@ -48,6 +48,7 @@ function boot() {
     if (has('acl-deny')) throw Error('거부');
     return inspect(...a);
   };
+  acl.inspectSync = () => { throw Error('서버에서 동기 접근 확인을 불렀다'); };
   require(path.resolve('platform/server.js'));
 }
 
@@ -193,6 +194,20 @@ else {
       h.flag(name, false);
       assert.equal((await h.ws('list', {})).code, 200, '확인되면 같은 세션으로 다시 읽는다');
     }
+    // 이름 저장: 동기 확인 없이 저장하고, 확인하지 못하면 저장하지 않는다.
+    const rename = async (name, before) => {
+      const { v } = await h.ws('list', {});
+      const p = await h.ws('preview', { version: v.version, input: { op: 'edit', id: 'installation', root: h.root, name } });
+      assert.equal(p.code, 200, JSON.stringify(p.v));
+      before?.();
+      return h.ws('apply', { ticket: p.v.ticket });
+    };
+    const saved = await rename('새 이름');
+    assert.equal(saved.code, 200, JSON.stringify(saved.v));
+    assert.equal(saved.v.rows[0].name, '새 이름');
+    assert.equal((await rename('저장 안 됨', () => h.flag('acl-timeout', true))).code, 503);
+    h.flag('acl-timeout', false);
+    assert.equal((await h.ws('list', {})).v.rows[0].name, '새 이름');
     // 첫 연결: 503 뒤에는 같은 seed로 다시 시도할 수 있고, 거부된 seed와 이미 쓴 seed는 쓸 수 없다.
     const back = h.forget(), one = await h.seed(), two = await h.seed();
     h.flag('acl-timeout', true);
