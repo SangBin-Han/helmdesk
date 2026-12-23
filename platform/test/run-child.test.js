@@ -53,6 +53,15 @@ test('시간이 지나면 결과를 바로 주고 자식과 하위 프로세스�
   if (process.platform !== 'win32') try { process.kill(pids[1]); } catch { /* 이미 끝났다. */ }
 });
 
+test('이미 끝난 자식의 PID에는 종료 명령을 보내지 않는다', async t => {
+  const made = deaf(t), run = start('git', [], { timeout: 50 });
+  let kills = 0;
+  Object.assign(made[0], { pid: 4321, exitCode: 0, kill() { kills++; } });
+  made[0].emit('exit', 0); // 하위 프로세스가 출력을 잡고 있어 close는 오지 않는다.
+  assert.equal((await run.result).timedOut, true);
+  assert.deepEqual([made.length, kills], [1, 0]);
+});
+
 test('한 줄에서는 하나씩 실행하고, 끝나지 않는 자식이 있으면 더 띄우지 않는다', async t => {
   const made = deaf(t), lane = createLane();
   const first = lane.run('git', [], { timeout: 50 }), second = lane.run('git', [], { timeout: 50 });

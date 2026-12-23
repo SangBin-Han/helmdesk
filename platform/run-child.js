@@ -12,6 +12,8 @@ const MAX_BYTES = 8 * 1024 * 1024;
 const TASKKILL = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
 
 function killTree(child) {
+  // 자식은 끝났고 하위 프로세스만 출력을 잡고 있을 수 있다. 끝난 PID는 다른 프로세스가 다시 쓸 수 있으므로 종료하지 않는다.
+  if (child.exitCode != null || child.signalCode != null) return;
   const direct = () => { try { child.kill('SIGKILL'); } catch { /* 이미 끝났다. */ } };
   if (process.platform !== 'win32' || !child.pid) return direct();
   // 부모를 먼저 끝내면 하위 프로세스를 찾지 못한다. 그래서 taskkill /T를 먼저 실행한다.
