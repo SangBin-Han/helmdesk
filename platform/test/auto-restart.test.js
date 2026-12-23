@@ -39,46 +39,46 @@ test('restartSafety: AP-66 값은 키가 있을 때만 보고, 모르면 안전�
   assert.deepEqual(restartSafety({ ...all, jobs: { digest: true, tidy: true, collect: true, prs: true } }).reasons, ['하루 정리 요청 중', '하루 정리 실행 중', '수집 중', 'PR 점검 중']);
 });
 
-test('version: 불러온 모듈 하나만 바뀐 커밋도 재시작이 필요하다', t => {
+test('version: 불러온 모듈 하나만 바뀐 커밋도 재시작이 필요하다', async t => {
   const { root, commit } = repo(t);
   const running = version.runningInfo(root);
   assert.ok(running.git && running.head);
-  assert.equal(version.diskInfo(running, FILES, root).restart, false);
+  assert.equal((await version.diskInfo(running, FILES, root)).restart, false);
   const head = commit('platform/project-team.js', '// changed\n');
-  const d = version.diskInfo(running, FILES, root);
+  const d = await version.diskInfo(running, FILES, root);
   assert.equal(d.restart, true);
   assert.equal(d.head, head);
   assert.deepEqual(d.dirty, []);
   // 예전 고정 목록(server.js 등 4개)만 보면 놓치는 경우다.
-  assert.equal(version.diskInfo(running, version.SERVER_FILES, root).restart, false);
+  assert.equal((await version.diskInfo(running, version.SERVER_FILES, root)).restart, false);
 });
 
-test('version: 불러오지 않은 파일만 바뀐 커밋은 재시작하지 않는다', t => {
+test('version: 불러오지 않은 파일만 바뀐 커밋은 재시작하지 않는다', async t => {
   const { root, commit } = repo(t);
   const running = version.runningInfo(root);
   commit('platform/index.html', '<p>new</p>\n');
-  assert.equal(version.diskInfo(running, FILES, root).restart, false);
+  assert.equal((await version.diskInfo(running, FILES, root)).restart, false);
 });
 
-test('version: 커밋하지 않은 변경은 dirty로 알린다', t => {
+test('version: 커밋하지 않은 변경은 dirty로 알린다', async t => {
   const { root } = repo(t);
   const running = version.runningInfo(root);
   fs.writeFileSync(path.join(root, 'platform', 'server.js'), '// half done\n');
-  const d = version.diskInfo(running, FILES, root);
+  const d = await version.diskInfo(running, FILES, root);
   assert.deepEqual(d.dirty, ['platform/server.js']);
   assert.equal(d.restart, false); // 커밋이 그대로이므로 재시작 필요도 아니다.
 });
 
-test('version: config.json의 autoRestart만 바꾸면 재시작하지 않고, 다른 값을 바꾸면 재시작한다', t => {
+test('version: config.json의 autoRestart만 바꾸면 재시작하지 않고, 다른 값을 바꾸면 재시작한다', async t => {
   const { root } = repo(t);
   const running = version.runningInfo(root);
   const cfg = path.join(root, 'platform', 'config.json');
   fs.writeFileSync(cfg, JSON.stringify({ agents: { worker: 'claude' }, autoRestart: 'off' }, null, 2));
-  let d = version.diskInfo(running, FILES, root);
+  let d = await version.diskInfo(running, FILES, root);
   assert.equal(d.restart, false);
   assert.equal(d.autoRestart, 'off');
   fs.writeFileSync(cfg, JSON.stringify({ agents: { worker: 'codex' }, autoRestart: 'off' }));
-  d = version.diskInfo(running, FILES, root);
+  d = await version.diskInfo(running, FILES, root);
   assert.equal(d.restart, true);
 });
 
@@ -115,11 +115,11 @@ test('restart: 장부의 화면 확인 줄을 작업별로 읽는다', () => {
     ['AP-66', '설정 > 버전과 재시작의 켜기/끄기', '1234567'], ['AP-67', '홈의 한 줄', '89abcde0']]);
 });
 
-test('restart: 이전 버전 폴더를 실행 중인 커밋으로 만들고 config.json을 복사한다', t => {
+test('restart: 이전 버전 폴더를 실행 중인 커밋으로 만들고 config.json을 복사한다', async t => {
   const { root, git, commit } = repo(t);
   const first = git('rev-parse', 'HEAD');
   commit('platform/server.js', '// two\n');
-  const a = help.archivePrev(root, first);
+  const a = await help.archivePrev(root, first);
   assert.ok(a.ok, a.reason);
   t.after(() => spawnSync('git', ['-C', root, 'worktree', 'remove', '--force', a.dir]));
   assert.equal(spawnSync('git', ['-C', a.dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim(), first);
@@ -127,7 +127,7 @@ test('restart: 이전 버전 폴더를 실행 중인 커밋으로 만들고 conf
   assert.ok(fs.existsSync(path.join(a.dir, 'platform', 'config.json')));
   // 다른 커밋으로 다시 만들면 지우고 새로 만든다.
   const second = git('rev-parse', 'HEAD');
-  assert.ok(help.archivePrev(root, second).ok);
+  assert.ok((await help.archivePrev(root, second)).ok);
   assert.equal(fs.readFileSync(path.join(a.dir, 'platform', 'server.js'), 'utf8'), '// two\n');
 });
 
@@ -185,15 +185,15 @@ test('start: startServer가 넘기는 명령에 표지 AI_TEAM_PAGE_SERVER=1이 
   assert.ok(help.PASS_ENV.includes('AI_TEAM_PAGE_SERVER'));
 });
 
-test('version: 병합·rebase·cherry-pick이 진행 중이면 gitOp로 알린다', t => {
+test('version: 병합·rebase·cherry-pick이 진행 중이면 gitOp로 알린다', async t => {
   const { root } = repo(t);
-  assert.equal(version.gitOperation(root), '');
+  assert.equal(await version.gitOperation(root), '');
   fs.writeFileSync(path.join(root, '.git', 'MERGE_HEAD'), 'x\n');
-  assert.equal(version.gitOperation(root), 'merge');
+  assert.equal(await version.gitOperation(root), 'merge');
   fs.unlinkSync(path.join(root, '.git', 'MERGE_HEAD'));
   fs.mkdirSync(path.join(root, '.git', 'rebase-merge'));
-  assert.equal(version.gitOperation(root), 'rebase');
-  assert.equal(version.gitOperation(path.join(os.tmpdir(), 'ap66-none-' + Date.now())), null);
+  assert.equal(await version.gitOperation(root), 'rebase');
+  assert.equal(await version.gitOperation(path.join(os.tmpdir(), 'ap66-none-' + Date.now())), null);
 });
 
 test('restart: 새 서버가 요청한 커밋의 다음 커밋으로 켜져도 성공으로 본다', async t => {

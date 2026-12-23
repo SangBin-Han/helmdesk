@@ -34,7 +34,7 @@ function fixture(root) {
   fs.writeFileSync(path.join(dest, 'config.json'), JSON.stringify({
     agents: { orchestrator: 'antigravity', pm: 'codex', worker: 'claude' }
   }));
-  const files = 'workspace-session workspaces win-acl start server task-state integrations/index integrations/github integrations/gmail integrations/slack integrations/notion tab-settings guides config version version-rule update local-usage token-metrics dependencies deploy sync sync-check sync-merge terminal-display stalled project-team project-ops decision-id decision-answer tidy restart-safety claude-model remove-worktree restart macos-resources checkout ps-list';
+  const files = 'workspace-session workspaces win-acl start server task-state integrations/index integrations/github integrations/gmail integrations/slack integrations/notion tab-settings guides config version version-rule update local-usage token-metrics dependencies deploy sync sync-check sync-merge terminal-display stalled project-team project-ops decision-id decision-answer tidy restart-safety claude-model remove-worktree restart macos-resources checkout run-child ps-list';
   for (const file of ['index.html','workspace-shell.html', ...files.split(' ').map(name => name + '.js')]) {
     const source = path.join(__dirname, file);
     assert(fs.lstatSync(source).isFile(), file);

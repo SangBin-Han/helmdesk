@@ -5,34 +5,35 @@
 // 이 파일은 git 상태를 바꾸지 않는다: fetch, pull, 브랜치 바꾸기, lock 지우기를 하지 않는다.
 const fs = require('fs');
 const path = require('path');
-const { spawnSync } = require('child_process');
+const { readGit } = require('./run-child');
 
 const MAIN = 'main';
 const LOCK_MIN = 10;
 
-// 읽기 전용 git 호출. --no-optional-locks: git status 같은 명령이 index를 새로 고치려고 index.lock을 잡지 않게 한다.
-function git(root, args) {
-  const r = spawnSync('git', ['--no-optional-locks', '-C', root, ...args], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
-  return { ok: r.status === 0, out: String(r.stdout || '').trim() };
+// 읽기 전용 git 호출(AP-135: 비동기). 시간 초과는 예외로 올라간다. 일반 실패는 ok: false다.
+async function git(root, args) {
+  const r = await readGit(root, args);
+  return { ok: r.ok, out: r.out.trim() };
 }
 
 // 지금 상태를 읽는다. 읽지 못한 값은 null이고, null이면 경고를 내지 않는다(모르는 것을 경고로 보이지 않는다).
+// git이 시간 안에 답하지 않으면 예외를 던진다. 부르는 쪽은 "경고 없음"으로 보지 않는다(AP-135).
 // run: 시험용 git 대신 함수. stat: 시험용 fs.statSync 대신 함수.
-function inspect(root, now = Date.now(), { run = git, stat = fs.statSync } = {}) {
+async function inspect(root, now = Date.now(), { run = git, stat = fs.statSync } = {}) {
   const out = { branch: null, detached: false, head: '', behind: null, lockMin: null };
-  const sym = run(root, ['symbolic-ref', '--short', '-q', 'HEAD']);
+  const sym = await run(root, ['symbolic-ref', '--short', '-q', 'HEAD']);
   if (sym.ok && sym.out) out.branch = sym.out;
   else {
-    const h = run(root, ['rev-parse', '--short', 'HEAD']);
+    const h = await run(root, ['rev-parse', '--short', 'HEAD']);
     if (h.ok && h.out) { out.detached = true; out.head = h.out; }
   }
   if (out.branch === MAIN) {
     // 로컬 origin/main 기록만 본다. 서버는 fetch하지 않는다.
-    const b = run(root, ['rev-list', '--count', `HEAD..refs/remotes/origin/${MAIN}`]);
+    const b = await run(root, ['rev-list', '--count', `HEAD..refs/remotes/origin/${MAIN}`]);
     const n = Number(b.out);
     if (b.ok && Number.isInteger(n) && n >= 0) out.behind = n;
   }
-  const d = run(root, ['rev-parse', '--git-dir']);
+  const d = await run(root, ['rev-parse', '--git-dir']);
   if (d.ok && d.out) {
     try { out.lockMin = Math.max(0, Math.floor((now - stat(path.join(path.resolve(root, d.out), 'index.lock')).mtimeMs) / 60000)); }
     catch (e) { out.lockMin = e && e.code === 'ENOENT' ? -1 : null; } // -1: lock 없음

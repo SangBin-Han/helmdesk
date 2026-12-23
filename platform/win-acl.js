@@ -4,6 +4,7 @@
 // 해석할 수 없는 SDDL, PowerShell 실패, 시간 초과, 잘못된 출력은 모두 거부한다.
 const path = require('path');
 const cp = require('child_process');
+const { createLane } = require('./run-child');
 
 // PATH에 의존하지 않도록 절대 경로로 실행한다(PATH의 Git whoami가 먼저 실행된 사례, AP-91 계획 3절).
 // 늘 Windows 경로이므로 path.win32로 만든다(POSIX에서 시험할 때도 절대 경로가 되도록).
@@ -130,15 +131,23 @@ function options() {
   delete env.PSModulePath;
   return {env, timeout: TIMEOUT_MS, maxBuffer: MAX_OUTPUT, windowsHide: true, encoding: 'utf8'};
 }
+// AP-135: "확인하지 못함"(시간 초과, PowerShell을 실행하지 못함)에는 status 503을 붙인다. 접근은 똑같이 거부하고, 응답 코드만 409와 구분한다.
+// PowerShell이 끝났는데 실패했거나(종료 코드 1) 출력이 잘못되면 status를 붙이지 않는다. 부르는 쪽은 그것을 409로 답한다.
+const unchecked = () => Object.assign(Error('접근 권한을 시간 안에 확인하지 못했습니다.'), {status: 503});
+const failed = () => Error('접근 권한 확인에 실패했습니다.');
 function runSync(text) {
-  return cp.execFileSync(POWERSHELL, ARGS, {...options(), input: text, stdio: ['pipe', 'pipe', 'ignore']});
+  try { return cp.execFileSync(POWERSHELL, ARGS, {...options(), input: text, stdio: ['pipe', 'pipe', 'ignore']}); }
+  // execFileSync 오류의 status는 프로세스 종료 코드다. HTTP 코드로 쓰이지 않게 새 오류로 바꾼다.
+  catch (e) { throw e.code === 'ETIMEDOUT' || (e.status == null && e.code !== 'ENOBUFS') ? unchecked() : failed(); }
 }
-function runAsync(text) {
-  return new Promise((resolve, reject) => {
-    const child = cp.execFile(POWERSHELL, ARGS, options(), (err, stdout) => err ? reject(err) : resolve(stdout));
-    child.stdin.on('error', () => {});
-    child.stdin.end(text);
-  });
+// 요청마다 새로 확인하므로 결과를 캐시하지 않는다. 끝나지 않은 PowerShell이 4개면 더 띄우지 않고 503으로 답한다.
+const lane = createLane(4);
+async function runAsync(text) {
+  const {env} = options();
+  const r = await lane.run(POWERSHELL, ARGS, {env, timeout: TIMEOUT_MS, maxBytes: MAX_OUTPUT, input: text});
+  if (r.timedOut || r.failed) throw unchecked();
+  if (!r.ok) throw failed();
+  return r.out;
 }
 // 출력은 정확히 count+1줄이어야 한다. SDDL 줄은 공백 없는 출력 가능 ASCII만 받는다(해석은 allowed가 다시 한다).
 function result(out, count) {

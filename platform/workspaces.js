@@ -352,6 +352,24 @@ function commit(before,index,data) {
   }
   check(snapshot().version===hash(pair));
 }
+// commit의 비동기판(AP-135). 페이지 서버가 쓴다. 마지막 확인이 끝난 뒤 rename까지는 기다림 없이 이어진다.
+async function commitAsync(before,index,data) {
+  if (!win) return commit(before,index,data);
+  const file=before.files[index], tmp=file+'.'+randomUUID()+'.tmp';
+  const pair=postimage(before,index,data);
+  const version=async()=>(await snapshotAsync(true)).version;
+  check(await version()===before.version);
+  const fd=fs.openSync(tmp,'wx',0o600);
+  try {
+    try { fs.writeFileSync(fd,pair[index]); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    check(await winCheckAsync(storage(true),[[tmp,false]]) && await version()===before.version);
+    fs.renameSync(tmp,file);
+  } catch (err) {
+    if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    if (await version()!==hash(pair)) throw err;
+  }
+  check(await version()===hash(pair));
+}
 function update(entry,remove,inspect,expected) {
   return locked(before=>{
     if(expected) check(before.version===expected);
@@ -445,4 +463,4 @@ function propose(s,input,newId) {
   return {row,old:old||null,proof,index:overlay?1:0,data:overlay?web:{version:1,entries}};
 }
 
-module.exports.web={locked,lockedAsync,snapshot,snapshotAsync,installation,facts,propose,commit,postimage,hash,compatible,summary};
+module.exports.web={locked,lockedAsync,snapshot,snapshotAsync,installation,facts,propose,commit,commitAsync,postimage,hash,compatible,summary};
