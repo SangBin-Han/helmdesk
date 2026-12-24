@@ -122,9 +122,9 @@ test('합성 보고서만 읽고 카드에 공개 결과와 실제 대기 시간
   const dir=path.join(root,'runs','X-1');
   fs.mkdirSync(dir,{recursive:true});
   fs.writeFileSync(path.join(dir,'verify.md'),'Internal notes.');
-  const collect=Function('allTasks','taskState','TASK_RE','require','guides','ROOT',
+  const collect=Function('allTasks','taskState','TASK_RE','require','guides','ROOT','fs','path',
     server.slice(server.indexOf('function cardResult('),server.indexOf('function today()'))+';return cardFacts')(
-      p=>p.tasks,require('../task-state'),/^[A-Z]{1,6}-\d{1,4}$/,require,require('../guides'),root);
+      p=>p.tasks,require('../task-state'),/^[A-Z]{1,6}-\d{1,4}$/,require,require('../guides'),root,fs,path);
   const s=sample();
   s.projects[0].conflicts=new Set();
   s.projects[0].tasks[0].status='끝남';
@@ -138,9 +138,9 @@ test('합성 보고서만 읽고 카드에 공개 결과와 실제 대기 시간
 });
 
 function checkCard(text, expected={}, forbidden=[]) {
-  const collect=Function('allTasks','taskState','TASK_RE','require','guides','ROOT',
+  const collect=Function('allTasks','taskState','TASK_RE','require','guides','ROOT','fs','path',
     server.slice(server.indexOf('function cardResult('),server.indexOf('function today()'))+';return cardFacts')(
-      p=>p.tasks,require('../task-state'),/^X-1$/,require,{snapshot:()=>({text})},'/');
+      p=>p.tasks,require('../task-state'),/^X-1$/,require,{snapshot:()=>({text})},'/',{existsSync:file=>file===path.join('/','runs','X-1','report.md')},path);
   const s=sample();
   s.projects[0].conflicts=new Set();
   s.projects[0].tasks[0].status='끝남';

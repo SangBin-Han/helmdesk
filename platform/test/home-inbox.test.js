@@ -63,7 +63,7 @@ function element(tag,props,...kids) {
 test('추가 요청은 대상이 바뀌면 거부하고 명시적 전송에만 작업을 붙인다',async()=>{
   const result={...v('T'),title:'작업'},views=new Map([['p/T',result]]),calls=[];
   const compose=Function('cardViews','fetch','el',part('const cardKey =','let cardViews')+
-    part('async function postRequest','const composer=')+
+    part('const attempts=new WeakMap','const composer=')+
     'const composers=new Map(),currentTab="mine",homeFeedback=()=>{},load=()=>{};'+
     part('function followUp','function homeResult')+'return followUp')(views,async(url,opts)=>{
       calls.push([url,opts.headers['X-Decision-Page'],JSON.parse(opts.body)]);
@@ -75,7 +75,9 @@ test('추가 요청은 대상이 바뀌면 거부하고 명시적 전송에만 �
   assert.deepEqual(calls,[]);
   views.set('p/T',result);
   await Promise.all([send.onclick(),send.onclick()]);
-  assert.deepEqual(calls,[['/api/request','1',{text:'[p / T] 추가 요청 — 후속'}]]);
+  const requestId=calls[0][2].requestId;
+  assert.match(requestId,/^[a-f0-9-]{36}$/);
+  assert.deepEqual(calls,[['/api/request','1',{requestId,text:'[p / T] 추가 요청 — 후속'}]]);
 });
 test('할 일 완료 알림은 중복 클릭과 보류 항목을 거부한다',async()=>{
   const calls=[],x={text:'검토',held:true},t={id:'T',todos:[x]},p={name:'p',tasks:[t]};

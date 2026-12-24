@@ -166,7 +166,7 @@ function aggregate(rows, roots, previous, at, cores) {
 async function collect(options, run = read, uid = process.getuid()) {
   const { agents, orca, workers, previous, cores } = options;
   const [rows, live, assignments] = await Promise.all([
-    processes(new Set(Object.values(agents)), uid, run), localHandles(orca, run), workers(),
+    processes(new Set(Object.values(agents)), uid, run), Object.hasOwn(options, 'live') ? options.live : localHandles(orca, run), workers(),
   ]);
   if (!rows || !live) return null;
   const { roots, incomplete } = identify(rows, live, assignments, options);

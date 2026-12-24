@@ -52,13 +52,13 @@ async function open({ faults = {}, reloads = 0, start = true } = {}) {
     if (fault) { setTimer(() => end(reject, Object.assign(Error(), { name: 'TimeoutError' })), o.signal.ms); s.late = () => answers[action](body, o.headers); return; }
     reply(() => answers[action](body, o.headers));
   });
-  const cache = s.dom = {}, document = { body: new Node('body'), createElement: t => new Node(t),
+  const cache = s.dom = {}, document = { documentElement:{dataset:{}}, body: new Node('body'), createElement: t => new Node(t),
     querySelector: q => cache[q] ??= Object.assign(new Node(q), { open: false }) };
   document.body.append = f => s.frames.push(f);
   class MessageChannel { constructor() { this.port1 = { sent: [], postMessage(m) { this.sent.push(m); }, close() {} }; this.port2 = {}; s.ports.push(this.port1); } }
   const code = shellHtml.match(/<script>\n([\s\S]*)<\/script>\n<\/html>/)[1].replace('/*ROUTES*/', 'function allowed(){return true}')
     .replace('/*BOOT*/', JSON.stringify({ seed: 's', namespace: 'n', source: Buffer.from('<head></head>').toString('base64') }));
-  const names = { document, window: {}, navigator: {}, location: Object.assign(new URL('http://127.0.0.1:4517/'), { reload: () => { s.reloaded++; } }),
+  const names = { matchMedia:()=>({matches:false,addEventListener(){}}),document, window: {}, navigator: {}, location: Object.assign(new URL('http://127.0.0.1:4517/'), { reload: () => { s.reloaded++; } }),
     performance: { now: () => s.now }, fetch, MessageChannel, localStorage: {}, AbortSignal: { timeout: ms => ({ ms }) },
     sessionStorage: { getItem: k => s.store[k] ?? null, setItem: (k, v) => { s.store[k] = v; }, removeItem: k => { delete s.store[k]; } },
     setInterval: (f, ms) => setTimer(f, ms, ms), setTimeout: setTimer, clearTimeout: t => { s.timers = s.timers.filter(x => x !== t); },
@@ -92,11 +92,11 @@ const sealed = s => s.ports.some(p => p.sent.some(m => m.type === 'offline'));
 // 본문의 load()를 그대로 실행한다. 그리는 함수는 모두 빈 함수로 둔다.
 test('본문: 첫 조회를 다음 조회가 대신해도 처음 그린 때 ready를 한 번 보낸다', async () => {
   const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8').replace(/\r\n/g, '\n');
-  const from = html.indexOf('async function load(force) {'), to = html.indexOf('setInterval(load, 15000);', from);
+  const from = html.indexOf('async function load(force) {'), to = html.indexOf('let checking=false, delay=500;', from);
   assert.ok(from > 0 && to > from);
   const sent = [], answers = [];
   const any = new Proxy(function () {}, { get: (t, k) => k === Symbol.toPrimitive ? () => '' : k === Symbol.iterator ? () => [][Symbol.iterator]() : k === 'then' ? undefined : any, set: () => true, apply: () => any });
-  const own = { managed: { emit: m => sent.push(m.type), initial: '' }, stateRead: 0, lastState: null, localPrefix: '', cardViews: new Map(), expandedCard: '', lastKey: '', doneLogKey: '', currentTab: 'home',
+  const own = { composing:false, deferred:false, document:{activeElement:{matches:()=>false,closest:()=>null},getElementById:()=>any}, managed: { emit: m => sent.push(m.type), initial: '' }, stateRead: 0, lastState: null, localPrefix: '', cardViews: new Map(), expandedCard: '', lastKey: '', doneLogKey: '', currentTab: 'home',
     cardViewsFor: () => new Map(), crIsOpen: () => false, fetch: () => new Promise(r => answers.push(() => r({ ok: true, json: async () => ({ generatedAt: 0 }) }))) };
   const env = new Proxy(own, { has: (t, k) => k in t || !(k in globalThis), get: (t, k) => k === Symbol.unscopables ? undefined : k in t ? t[k] : any });
   const load = Function('env', `with(env){${html.slice(from, to)}\nreturn load;}`)(env);
@@ -272,4 +272,49 @@ test('전환 응답을 놓치면 본문을 잠근 채 확인하고, 시작되지
   await s.run(10000);
   assert.equal(s.port().sent.filter(m => m.type === 'unlock').length, 1);
   assert.equal(s.server.selected, 'installation'); assert.equal(s.lost(), false); assert.equal(s.frames.length, 1);
+});
+for(const query of [{decision:'D901'},{view:'version'},{kind:'decision',q:''}]) test('old response cannot cross a switch '+JSON.stringify(query),async()=>{
+  const s=await open(),old=s.port(),p=Promise.withResolvers();
+  s.server.ticket='t';
+  s.faults.data=[()=>p.promise];
+  await s.say({type:'data',id:99,call:{method:'GET',route:'state',query,body:null}});
+  s.shell.go('other');await settle();
+  await s.say({type:'ack',request:old.sent.find(m=>m.type==='lock').request,clean:true});
+  await settle();
+  assert.notEqual(s.port(),old);
+  p.resolve({code:200,value:{decision:{id:'D901',title:'old'},version:'old',counts:{old:1}}});
+  await settle();
+  assert.equal(s.answer(99),undefined);
+  assert(!old.sent.some(m=>m.id===99));
+});
+
+test('이전 공간의 지연 저장 결과는 새 실행에 노출되지 않는다', async () => {
+  for(const result of [{state:'committed'},{code:200,value:{tabs:{saveId:'private-A'}}}]){
+    const s=await open();
+    let finish;
+    s.faults.data=[()=>new Promise(resolve=>{finish=resolve;})];
+    await s.data(41,'POST','settings/tabs',{saveId:'private-A'});
+    s.server.ticket='t';
+    s.shell.go('other');await settle();
+    await s.say({type:'ack',request:s.port().sent.find(m=>m.type==='lock').request,clean:true});
+    assert.equal(s.server.selected,'other');
+    assert.equal(s.frames.length,2);
+    finish(result);await settle();
+    assert.equal(s.dom['#save-result'].textContent,'');
+    assert.equal(s.answer(41),undefined);
+    assert.doesNotMatch(JSON.stringify(s.port().sent),/private-A/);
+    assert.equal(s.calls.filter(c=>c.method==='POST').length,1);
+  }
+});
+test('응답 유실 뒤 같은 실행의 저장 확인 상태만 전달한다',async()=>{
+  for(const state of ['committed','pending','unknown','expired']){
+    const s=await open();
+    if(state!=='expired')s.server.answers.receipt=()=>({state});
+    s.faults.data=[DROP];
+    await s.data(11,'POST','settings/tabs',{saveId:'x'});
+    await s.run(20000);
+    assert.equal(s.answer(11).code,503);
+    assert.equal(s.answer(11).value.receipt,state==='expired'?'unknown':state);
+    assert.equal(s.calls.filter(c=>c.method==='POST').length,1);
+  }
 });

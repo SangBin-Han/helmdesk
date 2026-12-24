@@ -162,7 +162,7 @@ function blockers(x) {
   else if (x.overwrite.length) out.push(`새 버전이 ${x.overwrite.slice(0, 5).join(', ')}${x.overwrite.length > 5 ? ` 외 ${x.overwrite.length - 5}개` : ''}을 덮어씁니다. 파일을 옮긴 뒤 다시 누르세요.`);
   if (x.remoteOk === false) out.push(x.remoteError || '원격 주소가 바뀌어 업데이트하지 않습니다.');
   if (x.failedBefore) out.push('이 버전은 이 PC에서 켜지지 않았습니다. 고친 버전을 기다리세요.');
-  if (!x.safety) out.push('워커와 팀장 상태를 확인하지 못했습니다.');
+  if (typeof x.safety?.safe!=='boolean' || (!x.safety.safe && !Array.isArray(x.safety.reasons))) out.push('워커와 팀장 상태를 확인하지 못했습니다.');
   else if (!x.safety.safe) out.push(`${x.safety.reasons.join(' · ')}. 작업이 끝나면 다시 누르세요.`);
   if (x.busy) out.push('서버가 재시작을 준비 중입니다. 잠시 뒤 다시 누르세요.');
   return out;
@@ -305,7 +305,7 @@ function createUpdater(opts) {
   }
 
   // 6-A: 화면에 보인 커밋으로만 fast-forward한다.
-  async function apply(commit) {
+  async function apply(commit, finish) {
     if (opts.enabled === false) return [403, { error: '이 사본에서는 업데이트할 수 없습니다.' }];
     if (typeof commit !== 'string' || !SHA_RE.test(commit)) return [400, { error: '커밋 번호 형식이 틀립니다.' }];
     if (st.applying || st.checking) return [409, { error: '이미 확인하거나 업데이트하는 중입니다.' }];
@@ -313,13 +313,22 @@ function createUpdater(opts) {
     if (!st.remoteHead || commit !== st.remoteHead || !st.entries.length) return [409, { error: '화면에 보인 버전이 지금 확인한 버전과 다릅니다. 다시 확인하세요.' }];
     st.applying = true;
     try {
+      const r = root();
       const x = await localState(commit, true);
       const list = blockers(x);
       if (list.length) return [409, { error: '업데이트하지 않았습니다.', blocks: list }];
-      const r = root();
       const from = await run(r, ['rev-parse', '--verify', 'HEAD']);
       if (!from.ok || !SHA_RE.test(from.out.trim())) return [409, { error: '지금 커밋을 읽지 못했습니다.' }];
-      st.lastApplyAt = now();
+      // HEAD may have waited behind another job. Sample again, then dispatch in this turn.
+      let safety;
+      try { safety=await opts.safety(true); } catch { safety=null; }
+      const at=now();
+      if(safety?.safe!==true || opts.busy?.() || opts.failed?.()?.commit===commit ||
+         root()!==r || st.remoteHead!==commit || !st.entries.length || st.checking || !st.applying)
+        return [409,{error:'업데이트 직전 작업 상태나 대상이 바뀌었습니다.'}];
+      const denied=[503,{error:'업데이트 권한이나 백업을 확인하지 못했습니다.'}];
+      try { if(finish(r,commit)!==true) return denied; } catch { return denied; }
+      st.lastApplyAt = at;
       const m = await run(r, ['merge', '--ff-only', '--no-edit', commit], { readOnly: false, timeout: FETCH_MS });
       if (!m.ok) return [409, { error: `업데이트하지 못했습니다. ${m.err}`.trim() }];
       const to = await run(r, ['rev-parse', '--verify', 'HEAD']);

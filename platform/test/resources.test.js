@@ -22,6 +22,7 @@ function mock(platform, rows, mac = async () => sample, projects) {
     require: id => { if (id === './ps-list') return psList; assert.equal(id, './macos-resources'); return { collect: mac }; },
     process: { platform }, AGENTS: { worker: 'codex' }, Date: class extends Date { static now() { return now; } },
     os: { cpus: () => Array(4).fill({ times: { idle: now / 2, user: now / 2 } }), totalmem: () => 2 ** 30, freemem: () => 2 ** 29 },
+    projectState: () => context.state(),
     state: () => ({ projects: projects || [{ name: 'example', tasks: [{ id: 'XX-1', title: '검사', worker: 'ctx_ab' }] }] }),
     allTasks: p => p.tasks, pmTerminals: () => ({}), orchestratorTerminal: () => null, ORCA: 'orca',
     orca: async () => ({ ok: true, out: JSON.stringify({ result: { workers: [{ dispatchId: 'ctx_ab', terminal: handle, state: 'ready' }] } }) }),

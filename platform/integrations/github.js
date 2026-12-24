@@ -44,14 +44,16 @@ function prState(url) {
 
 // gh 계정이 작성자인 열린 PR. GraphQL 검색 한 번(100건마다 한 번)으로 읽는다.
 // 결과: { items, total, login, truncated, calls } 또는 { error, calls }.
-async function myOpenPrs(max) {
+async function myOpenPrs(max, current) {
   const items = [];
   let after = null, total = 0, more = false, login = '', calls = 0;
   do {
     const args = ['api', 'graphql', '-f', `query=${MYPR_QUERY}`, '-f', 'q=is:pr is:open author:@me archived:false sort:created-asc'];
     if (after) args.push('-f', `after=${after}`);
+    if (!current()) return {calls};
     calls++;
     const r = await ghJson(args);
+    if (!current()) return {calls};
     const d = r.data && r.data.data;
     if (!d || !d.search) return { calls, error: r.error || ((r.data && r.data.errors && r.data.errors[0] && r.data.errors[0].message) || 'gh 결과를 읽지 못했습니다.').slice(0, 200) };
     login = (d.viewer && d.viewer.login) || '';

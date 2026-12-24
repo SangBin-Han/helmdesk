@@ -36,6 +36,7 @@ function restartSafety(snapshot) {
   if (drafts === null) reasons.push('결정 상태 모름');
   else if (drafts) reasons.push(`결정 작성 중 ${drafts}건`);
   const jobs = s.jobs && typeof s.jobs === 'object' ? s.jobs : {};
+  if ('collect' in jobs && jobs.collect == null) reasons.push('수집 상태 모름');
   for (const [key, label] of Object.entries(JOB_LABELS)) if (jobs[key]) reasons.push(label);
   for (const [key, label] of Object.entries(FLAG_LABELS)) {
     if (!(key in s)) continue;

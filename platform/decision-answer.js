@@ -3,6 +3,42 @@
 'use strict';
 const fs = require('fs');
 
+// Hold the descriptor through rename so a replaced entry cannot reuse its inode.
+function publish(file, text, out, current) {
+  const tmp = file + '.' + process.pid + '.tmp';
+  const conflict = { ok: false, code: 409, error: '결정 저장 상태가 바뀌었습니다. 다시 확인해 주세요.' };
+  let fd, created, published = false;
+  function owned() {
+    if (!created) return false;
+    const entry = fs.lstatSync(tmp, { bigint: true });
+    return entry.isFile() && entry.nlink === 1n && entry.dev === created.dev && entry.ino === created.ino;
+  }
+  function valid() {
+    if (current && !current()) return false;
+    const st = fs.lstatSync(file);
+    return st.isFile() && st.nlink === 1 && fs.readFileSync(file, 'utf8') === text;
+  }
+  try {
+    if (!valid()) return conflict;
+    fd = fs.openSync(tmp, 'wx', 0o600);
+    created = fs.fstatSync(fd, { bigint: true });
+    if (!owned()) return conflict;
+    fs.writeFileSync(fd, out, 'utf8');
+    if (!valid() || !owned()) return conflict;
+    fs.renameSync(tmp, file);
+    published = true;
+  } catch (e) {
+    if (e.code === 'EEXIST' || e.code === 'ENOENT') return conflict;
+    throw e;
+  } finally {
+    if (fd !== undefined) {
+      try { if (!published && owned()) fs.unlinkSync(tmp); }
+      catch { /* Leave uncertain entries alone. */ }
+      finally { fs.closeSync(fd); }
+    }
+  }
+}
+
 // question(AP-69): PM이 질문에 답하고 선택지를 고치는 중이라 답을 받지 않는다. 질문 쓰기는 서버 answer()가 따로 하고 write()를 부르지 않는다.
 const OPEN = new Set(['open']);
 const QUESTION_LOCK = 'PM이 질문에 답하는 중이라 답을 잠갔습니다. PM 답이 오면 다시 보내 주세요.';
@@ -80,7 +116,7 @@ function setMeta(front, key, value, after) {
 
 // 결정 파일에 답을 쓴다. via: 'page' | 'chat'. 채팅 답은 by(orchestrator|pm)와 quote(사용자 원문)가 있어야 한다.
 // 반환: { ok: true, choice, answerText } 또는 { ok: false, code, error }. code는 페이지 서버의 HTTP 상태 코드로 쓴다.
-function write(file, { choice, memo, via = 'page', by, quote, now = stamp() } = {}) {
+function write(file, { current, choice, memo, via = 'page', by, quote, now = stamp() } = {}) {
   let text;
   try { text = fs.readFileSync(file, 'utf8'); } catch { return { ok: false, code: 404, error: '결정 파일이 없습니다.' }; }
   const d = parseDecision(text);
@@ -125,9 +161,8 @@ function write(file, { choice, memo, via = 'page', by, quote, now = stamp() } = 
     if (d2 && !OPEN.has(d2.status)) return { ok: false, code: 409, error: refusal(d2), recorded: refused(d2) };
     return { ok: false, code: 409, error: '결정 파일이 방금 바뀌었습니다. 다시 시도해 주세요.' };
   }
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, out, 'utf8');
-  fs.renameSync(tmp, file);
+  const failure = publish(file, text, out, current);
+  if (failure) return failure;
   return { ok: true, choice: line ? Number(choice) : null, answerText };
 }
 
@@ -164,7 +199,7 @@ function createBatcher({ send, onDrop = dropLog, delayMs = 60000, setTimer = set
 // - `## 대화`가 없으면 `## 답` 앞에 만든다. frontmatter의 status 줄만 바꾼다.
 // - 쓰기 직전에 파일을 다시 읽어, 그 사이 PM이 고쳤으면 덮어쓰지 않는다(AP-70).
 // 반환: { ok: true, project } 또는 { ok: false, code, error }.
-function writeQuestion(file, { memo, now = stamp() } = {}) {
+function writeQuestion(file, { current, memo, now = stamp() } = {}) {
   let text;
   try { text = fs.readFileSync(file, 'utf8'); } catch { return { ok: false, code: 404, error: '결정 파일이 없습니다.' }; }
   const d = parseDecision(text);
@@ -196,9 +231,8 @@ function writeQuestion(file, { memo, now = stamp() } = {}) {
   let again;
   try { again = fs.readFileSync(file, 'utf8'); } catch { return { ok: false, code: 404, error: '결정 파일이 없습니다.' }; }
   if (again !== text) return { ok: false, code: 409, error: '결정 파일이 방금 바뀌었습니다. 화면을 새로 고친 뒤 다시 보내 주세요.' };
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, out, 'utf8');
-  fs.renameSync(tmp, file);
+  const failure = publish(file, text, out, current);
+  if (failure) return failure;
   return { ok: true, project: d.project };
 }
 

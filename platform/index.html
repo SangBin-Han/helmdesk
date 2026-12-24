@@ -78,7 +78,7 @@ if(managed) {
           for(const [label,value] of settingChanges.get(model)||[])
             remember(label+' · '+(value===''?'(비움)':value===false?'끔 (false)':value===true?'켬 (true)':value));
         }
-        if(tabEdit) remember(JSON.stringify({start:tabEdit.start,hidden:tabEdit.hidden,order:tabEdit.order},null,2));
+        if(tabEdit) remember(JSON.stringify(tabEdit,null,2));
         const area=managed.sealed=document.createElement('textarea');
         area.readOnly=true; area.value=[...values].join('\n\n');
         area.placeholder='남아 있는 입력이 없습니다.';
@@ -118,8 +118,15 @@ if(managed) {
     const [route,query]=url.slice(5).split('?'),id=++seq,method=opts.method||'GET';
     if(method==='POST') writing++;
     try {
-      return await new Promise(resolve=>{
-        waiting.set(id,resolve);
+      return await new Promise((resolve,reject)=>{
+        const signal=method==='GET' && opts.signal;
+        const abort=()=>{waiting.delete(id);reject(signal.reason);};
+        if(signal?.aborted) return abort();
+        if(signal) signal.addEventListener('abort',abort,{once:true});
+        waiting.set(id,value=>{
+          if(signal) signal.removeEventListener('abort',abort);
+          resolve(value);
+        });
         managed.emit({type:'data',id,call:{method,route,query:Object.fromEntries(new URLSearchParams(query)),body:opts.body?JSON.parse(opts.body):null}});
       });
     } finally { if(method==='POST') writing--; }
@@ -714,8 +721,10 @@ if(managed) {
   .crbtn .cr-dot { position: absolute; top: -2px; right: -2px; width: 9px; height: 9px; border-radius: 50%; background: var(--warn); box-shadow: 0 0 0 2px var(--bg); }
   .crbtn .upd-n { min-width: 18px; padding: 0 5px; border-radius: 999px; background: var(--warn); color: var(--bg); font-size: 11px; line-height: 18px; text-align: center; }
   #update-panel { width: min(680px, 94vw); }
-  #update-panel .upd-log { white-space: pre-wrap; max-height: 36vh; overflow: auto; font: 13px/1.5 inherit; background: var(--soft); border-radius: 10px; padding: 10px; margin: 6px 0 12px; }
-  #update-panel ul { max-height: 20vh; overflow: auto; margin: 4px 0 12px; font-size: 12px; }
+  #update-panel summary { cursor: pointer; margin-top: 16px; }
+  #update-panel .go { margin-top: 12px; }
+  #update-panel .upd-log { max-height: 36vh; overflow: auto; font-size: 13px; line-height: 1.5; background: var(--soft); border-radius: 10px; padding: 10px; margin: 6px 0 12px; }
+  #update-panel details ul { max-height: 20vh; overflow: auto; margin: 4px 0 12px; font-size: 12px; }
   body.cr-on { overflow: hidden; }
   .cr { position: fixed; inset: 0; z-index: 50; overflow-y: auto; background: var(--bg); animation: crin .3s ease-out; }
   @keyframes crin { from { opacity: 0; } to { opacity: 1; } }
@@ -912,6 +921,10 @@ if(managed) {
   svg text.card-action { font-size: 12px; fill: var(--accent); cursor: pointer; font-weight: 600; }
   .card-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   #donelog td.result-cell { white-space: normal; overflow-wrap: anywhere; min-width: 190px; }
+  #handoffs { margin:12px 0; overflow-wrap:anywhere }
+  #handoffs summary { cursor:pointer; color:var(--accent); font-weight:650; padding:10px 0 }
+  #wait-list .btn { margin:8px 6px 0 0 }
+  #ack-review ul { max-height:40vh; overflow:auto; overflow-wrap:anywhere }
   #draft-target { max-width: 440px; border: 1px solid var(--line); border-radius: 18px; padding: 24px; background: var(--card); color: var(--ink); overflow-wrap: anywhere; }
   #draft-target::backdrop { background: #191F2855; }
   #draft-target h2 { margin-top: 0; }
@@ -1209,8 +1222,24 @@ if(managed) {
 <g transform="rotate(-22 110 68)"><ellipse cx="110" cy="68" rx="105" ry="38" opacity=".23"/><ellipse cx="110" cy="68" rx="82" ry="28" opacity=".5" stroke-dasharray="2 5"/><circle cx="110" cy="68" r="41" fill="currentColor" fill-opacity=".045" stroke-opacity=".5"/><path d="M69 68a41 14 0 0 0 82 0M69 68a41 24 0 0 0 82 0M69 68a41 33 0 0 0 82 0" opacity=".35"/><circle cx="28" cy="68" r="4" fill="currentColor"/><circle cx="179" cy="40" r="6" fill="var(--card)"/></g><path d="M32 20v12m-6-6h12m150 64v16m-8-8h16" opacity=".65"/></svg></template>
     <div class="inbox-head">
       <h2>내가 확인할 것</h2>
+      <button class="go" type="button" id="home-compose" aria-haspopup="dialog">새 작업 지시</button>
       <div id="filters" role="group" aria-label="확인할 항목 선택"></div>
     </div>
+    <dialog id="ack-review" class="tool-dialog" aria-labelledby="ack-heading">
+      <h2 id="ack-heading">확인 표시할 결과</h2>
+      <p>승인하거나 할 일을 완료하지 않습니다.</p>
+      <ul></ul>
+      <button class="btn" type="button" autofocus>취소</button>
+      <button class="go" type="button">확인 표시</button>
+    </dialog>
+    <details id="handoffs" hidden>
+      <summary></summary>
+      <p class="small">새 인계는 이 화면을 연 뒤 아직 확인하지 않은 사용자 대기입니다. 확인해도 할 일은 남습니다. 실행 보고와 검증, 승인은 별도입니다.</p>
+      <label>대기 대상 <select id="wait-group"><option value="">전체</option><option>사용자</option><option>고객/외부</option><option>일정</option><option>선행 작업</option><option>내부 검토</option><option>미확인</option></select></label>
+      <select id="wait-order" aria-label="인계 조건"><option value="">모든 작업</option><option value="new">새 인계</option><option value="old">오래된 순</option><option value="noDue">기한 없음</option><option value="noTodo">할 일 줄 없음</option></select>
+      <span id="wait-count" role="status"></span><div id="wait-list"></div>
+    </details>
+    <input id="result-search" type="search" aria-label="확인한 결과 검색" placeholder="작업 번호, 제목, 요약 검색" hidden>
     <button class="linkbtn" type="button" id="ack-all" hidden>새 결과 모두 확인</button>
     <div id="home-feedback" role="status"></div>
     <div id="home-status" role="status">목록을 불러오는 중입니다.</div>
@@ -1248,7 +1277,7 @@ if(managed) {
   </div>
   <div class="panel" id="p-decisions" hidden>
     <details id="graph-fold" open><summary><h2>작업 현황</h2> <span class="small" id="graph-sum"></span><button type="button" class="result-filter" id="unread-board" hidden></button></summary>
-    <div class="card"><button type="button" class="result-filter" id="idle-toggle" aria-controls="graph" hidden></button><div class="scroll" id="graph" tabindex="0" role="region" aria-label="작업 현황, 좌우로 스크롤"></div>
+    <div class="card"><button type="button" class="result-filter" id="idle-toggle" aria-controls="graph" hidden></button><button type="button" class="result-filter" id="graph-more" aria-controls="graph" hidden></button><div class="scroll" id="graph" tabindex="0" role="region" aria-label="작업 현황, 좌우로 스크롤"></div>
     </div></details>
     <div id="sessions"></div>
   </div>
@@ -1285,6 +1314,15 @@ if(managed) {
       <p class="small" id="donelog-note"></p>
       <input type="text" id="donelog-q" class="findbox" placeholder="프로젝트, 작업 번호, 제목으로 찾기" aria-label="끝난 작업 기록 찾기" autocomplete="off">
       <section id="donelog"></section>
+    </details>
+    <details>
+      <summary>작업과 결정 검색</summary>
+      <div id="history-search">
+        <select aria-label="검색 범위"><option value="task">작업</option><option value="decision">결정</option></select>
+        <input class="findbox" maxlength="256" aria-label="검색어" placeholder="프로젝트, 번호, 제목">
+        <button type="button" class="btn">검색</button>
+      </div>
+      <section id="history-results" aria-live="polite"></section>
     </details>
   </div>
   <div class="panel" id="p-reqlog" hidden>
@@ -1347,7 +1385,7 @@ if(managed) {
       <div id="cr-integrations"></div>
       <h3>저장 방식</h3>
       <div id="cr-storage"></div>
-      <h3 id="tabs-head">탭 설정</h3>
+      <h3 id="tabs-head">업무와 탭 설정</h3>
       <div id="cr-tabset"></div>
       <h3>버전과 재시작</h3>
       <div id="cr-version"><p id="ver" class="small"></p><div id="ver-auto" class="small"></div><div id="ver-update" class="small"></div></div>
@@ -1651,7 +1689,36 @@ function decisionCard(d, taskTitle, home=false) {
   card = body;
   setOpen(opened.has(d.id));
   if (home) head.append(el('span',{class:'small'},'결정 내용과 답변'));
-  if (d.sections['배경']) {
+  let ready=!d.moreBackground;
+  if (d.moreBackground) {
+    const status=el('div',{class:'small',role:'status'});
+    const retry=el('button',{class:'btn',type:'button'},'배경 다시 읽기');
+    card.append(status,retry);
+    const read=async()=>{
+      if(ready || body.hidden || retry.disabled) return;
+      retry.disabled=true;
+      retry.hidden=true;
+      status.textContent='배경을 확인하고 있습니다.';
+      try {
+        const r=await fetch('/api/state?decision='+encodeURIComponent(d.id),{signal:AbortSignal.timeout(8000)});
+        const data=await r.json();
+        if(!r.ok || !d.expected || data.expected!==d.expected || data.decision?.id!==d.id ||
+           !outer.isConnected || managed?.locked || !lastState?.decisions.some(x=>x.id===d.id && x.expected===d.expected)) throw Error();
+        const detail=el('details',null,el('summary',null,'배경과 근거'),md(data.decision.sections['배경']));
+        detail.open=!matchMedia('(max-width:720px)').matches;
+        status.replaceWith(detail);
+        retry.remove();
+        ready=true;
+        sync();
+      } catch {
+        status.textContent='배경을 확인하지 못했습니다. 결정이 바뀌었다면 새로고침해 주세요.';
+        retry.disabled=retry.hidden=false;
+      }
+    };
+    retry.onclick=read;
+    head.addEventListener('click',read);
+    if(!body.hidden) queueMicrotask(read);
+  } else if (d.sections['배경']) {
     const detail=el('details',null,el('summary',null,'배경과 근거'),md(d.sections['배경']));
     head.addEventListener('click',()=>{ if (!body.hidden) detail.open=!matchMedia('(max-width:720px)').matches; });
     detail.open=!matchMedia('(max-width:720px)').matches;
@@ -1665,8 +1732,8 @@ function decisionCard(d, taskTitle, home=false) {
   const go = el('button', { class: 'go', type: 'button' }, '답 보내기');
   const ask = el('button', { class: 'ask', type: 'button' }, '질문하기');
   const sync = () => {
-    go.disabled = locked || draft.busy || (draft.choice == null && !draft.memo.trim());
-    ask.disabled = draft.busy || !draft.ask.trim();
+    go.disabled = !ready || locked || draft.busy || (draft.choice == null && !draft.memo.trim());
+    ask.disabled = !ready || draft.busy || !draft.ask.trim();
   };
   if (opts.length) {
     card.append(el('div', { class: 'label' }, '선택지'));
@@ -1700,14 +1767,14 @@ function decisionCard(d, taskTitle, home=false) {
   qa.addEventListener('input', () => { draft.ask = qa.value; sync(); });
   const qmsg = el('span', { class: 'msg' + (draft.askErr ? ' err' : '') }, draft.askMsg || '');
   const submit = async kind => {
-    if (draft.busy || draft!==drafts[d.id] || !lastState?.decisions.some(x=>decOpen(x) && JSON.stringify(x)===JSON.stringify(d))) return;
+    if (!ready || draft.busy || draft!==drafts[d.id] || !lastState?.decisions.some(x=>decOpen(x) && JSON.stringify(x)===JSON.stringify(d))) return;
     if (kind !== 'question' && locked) return;
     const out1 = kind === 'question' ? qmsg : msg;
     draft.busy = true; sync(); out1.textContent = '저장하는 중입니다.'; out1.className = 'msg';
     try {
       const r = await fetch(`/api/decisions/${encodeURIComponent(d.id)}/answer`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Decision-Page': '1' },
-        body: JSON.stringify(kind === 'question' ? { kind, memo: draft.ask } : { choice: draft.choice, memo: draft.memo }),
+        body: JSON.stringify({expected:d.expected,...(kind === 'question' ? { kind, memo: draft.ask } : { choice: draft.choice, memo: draft.memo })}),
       });
       const out = await r.json();
       if (!r.ok) throw new Error(out.error || '저장하지 못했습니다.');
@@ -1850,6 +1917,7 @@ function drawReviews(s) {
         el('div', { class: 'row' }, el('strong', null, '팀 공유 문구 '), el('code', null, `runs/${t.id}/team-share.md`), cp, done),
         el('div', { class: 'share-text' }, txt)));
     }
+    if (s.integrations?.features?.prRequest!==true) { groups[p.name].append(card); return; }
     const st = prUi[t.id] || (prUi[t.id] = { mode: '', memo: '' });
     const busy = a => reqs.some(q => !q.done && q.action === a);
     const msg = el('span', { class: 'msg' + (st.err ? ' err' : '') }, st.msg || '');
@@ -1895,6 +1963,24 @@ function drawReviews(s) {
 // 다른 세션과 "등록되지 않은 이전 세션" 표시는 리소스·지표 탭의 세션 목록에 둔다.
 // 마지막 말의 문장 모양으로 질문을 짐작하지 않는다. PM은 질문을 결정이나 할 일로 올린다.
 const stopNote = {}; // 작업 번호 → { msg, err, busy }. "PM에게 알리기" 결과를 다시 그려도 남긴다.
+function activityFresh(s) {
+  const age=Date.now()-s?.checkedAt;
+  return s?.verifiedSessions===true && Number.isFinite(s.checkedAt) && age>=0 && age<30000;
+}
+function expireActivity() {
+  const s=lastState;
+  sessionRows=[];
+  if(!s || managed?.sealed) return;
+  Object.assign(s,{sessions:[],verifiedSessions:false,restart:null});
+  drawSessions(s);
+  renderOps(s.lifecycle,s);
+  drawRestartLine(s);
+}
+function checkExpiry(){
+  if(lastState?.verifiedSessions && !activityFresh(lastState)) expireActivity();
+}
+setInterval(checkExpiry,500);
+document.addEventListener('visibilitychange',checkExpiry);
 function drawSessions(s) {
   const box = document.getElementById('sessions');
   const list = s.sessions || [];
@@ -1924,7 +2010,8 @@ function drawSessions(s) {
     const btn = el('button', { type: 'button', class: 'btn' }, n.busy ? '보내는 중' : 'PM에게 알리기');
     btn.disabled = !!n.busy || !t;
     btn.addEventListener('click', async () => {
-      stopNote[t] = { busy: true }; drawSessions(s);
+      if(!activityFresh(lastState) || !sessionRows.some(row=>row.stopped && row.x.task===t && row.x.terminalTag===r.x.terminalTag)) return checkExpiry();
+      stopNote[t] = { busy: true }; drawSessions(lastState);
       try {
         const res = await fetch('/api/worker/stopped', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Decision-Page': '1' }, body: JSON.stringify({ task: t }) });
         const out = await res.json().catch(() => ({}));
@@ -1932,7 +2019,7 @@ function drawSessions(s) {
         if (!res.ok) throw new Error(out.error || '보내지 못했습니다.');
         stopNote[t] = out.notify.sent ? { msg: `PM ${out.project}에 보냈습니다: "${out.text}"` } : { msg: `보내지 못했습니다. ${out.notify.reason} 보낼 문구: "${out.text}"`, err: true };
       } catch (e) { stopNote[t] = { msg: e.message, err: true }; }
-      drawSessions(s);
+      if(lastState) drawSessions(lastState);
     });
     // AP-81: 터미널을 여는 버튼은 두지 않는다. 서버는 화면의 요청으로 Orca 탭을 바꾸지 않는다. 시작 확인 창은 사람이 Orca에서 직접 답한다.
     return el('div', { style: 'padding:8px 0;border-bottom:1px solid var(--line)' }, head(r),
@@ -1948,6 +2035,15 @@ function drawSessions(s) {
   if ((tg.localSettings || []).length) gap.push(`.claude/settings.local.json이 있는 작업 폴더: ${tg.localSettings.join(', ')}. 규칙을 settings.json으로 옮겨야 합니다.`);
   if (gap.length) kids.push(el('div', { class: 'card', style: 'margin-top:16px' }, el('div', { class: 'tag' }, '워커가 시작 확인 창에서 멈출 수 있음'), ...gap.map(g => el('div', { class: 'small' }, g))));
   if (stopped.length) kids.push(el('div', { class: 'card', style: 'margin-top:16px' }, el('div', { class: 'tag' }, `멈춘 워커 ${stopped.length}개`), ...stopped.map(stopLine)));
+  const label=(s.verifiedSessions?'활동 확인':'활동 미확인')+
+    (s.checkedAt?' · 마지막 확인 '+new Date(s.checkedAt).toLocaleString('ko-KR'):'');
+  const signature=JSON.stringify([s.localProfile,s.verifiedSessions,rows,tg,stopNote]);
+  if(box.signature===signature){
+    if(!s.localProfile && box.firstChild.textContent!==label) box.firstChild.textContent=label;
+    return;
+  }
+  box.signature=signature;
+  if(!s.localProfile) kids.unshift(el('p',{class:'small'},label));
   box.replaceChildren(...kids);
   sessionRows = s.verifiedSessions ? rows : [];
   drawSessionList();
@@ -2465,14 +2561,25 @@ function drawDeploys(s) {
 // ---- PR 탭과 메인 한 줄 링크 (AP-38) ----
 // PR 탭을 보일지 정하는 한 곳. AP-37 연동 설정에서 코드 저장소가 "없음"이면 false를 돌려주게 이 함수만 고친다.
 // AP-37이 들어오기 전에는 늘 보인다.
-// 서버가 연동 설정(s.integrations, AP-37)을 주면 그 값을 쓰고, 옛 서버이면 지금처럼 늘 보인다.
-function prTabOn(s) { return !(s && s.integrations && s.integrations.features) || s.integrations.features.prTab !== false; }
-// ---- 연동 설정 (AP-37, D159) ----
+function prTabOn(s) { return s?.integrations?.features?.prTab === true; }
+function clearDevelopment() {
+  for (const id of ['reviews','myprs','myprs-count','deploy-slot','deploys']) document.getElementById(id).replaceChildren();
+  mine.pr=mine.prN=0;
+}
+function prepareDevelopment(s) {
+  const f = s.integrations?.features;
+  if (!prTabOn(s) || f.myPrs!==true) s.myPrs=null;
+  if (!prTabOn(s) || f.deploy!==true) s.deploy=null;
+  if (!prTabOn(s) || f.prWatch!==true)
+    for (const p of s.projects) for (const t of p.tasks) t.prStates=[];
+}
+
 // drawIntegrations(box): 연동 설정 화면 전체를 box 안에 그린다. 관제실 "설정" 섹션의 #cr-integrations에서 drawCrIntegrations가 부른다 (AP-46).
 // 기능 표는 서버(platform/integrations)가 정하고 여기서는 받은 값만 그린다.
 let integEdit = null;  // 저장하지 않은 선택. 15초마다 다시 그려도 지키려고 둔다.
 let integMsg = null;   // { text, err }
 let integKey = '';
+let integPending = null;
 function openIntegrations() {
   openControl();
   const h = document.getElementById('integ-head');
@@ -2482,23 +2589,35 @@ function drawIntegrations(box) {
   if (!box) return;
   const v = lastState && lastState.integrations;
   if (!v) { integKey = ''; box.replaceChildren(el('div', { class: 'card' }, el('p', { class: 'empty' }, '서버를 재시작하면 연동을 선택할 수 있습니다.'))); return; }
-  const key = JSON.stringify([v, integEdit, integMsg]);
+  const key = JSON.stringify([v, integEdit, integMsg, !!integPending]);
   if (key === integKey && box.firstChild) return; // 바뀐 것이 없으면 다시 그리지 않는다(선택 중인 라디오를 지킨다).
   integKey = key;
-  const cur = integEdit || Object.fromEntries([...v.kinds.map(k => [k.id, k.value]), ['inbox', Object.fromEntries(v.kinds.flatMap(k => k.options.flatMap(o => o.inbox.map(s => [s.id, s.on]))))]]);
-  const edit = () => (integEdit = integEdit || JSON.parse(JSON.stringify(cur)));
+  // Keep one record per intentional change. A refresh must never revive untouched sources.
+  function edit(field, value, current, label, display) {
+    const changes = { ...integEdit };
+    if (value === current && !integPending?.[field]) delete changes[field];
+    else changes[field] = { value, revision: v.revision, label, display };
+    setDraft(changes);
+    integMsg = null;
+    drawIntegrations(box);
+  }
+  function setDraft(changes) {
+    integEdit = Object.keys(changes).length ? changes : null;
+    for (const {label, display} of Object.values(changes)) trackSetting(changes, label, display);
+  }
   const card = el('div', { class: 'card' + (v.firstRun ? ' integ-first' : '') });
   if (v.firstRun) card.append(el('p', null, el('b', null, '처음 실행입니다. '), '쓰는 서비스를 고르고 저장하세요. 쓰지 않는 연동은 "없음"으로 두면 그 연동에 기대는 화면과 서버 작업이 꺼집니다.'));
   else card.append(el('p', { class: 'small', style: 'margin-top:0' }, '쓰지 않는 연동은 "없음"으로 고르세요. 그 연동에 기대는 화면과 서버 작업이 함께 꺼집니다. 설정은 이 PC의 settings/integrations.json에만 저장되고 배포 zip에 들어가지 않습니다.'));
   for (const k of v.kinds) {
     const name = `integ-${k.id}`;
+    const selected = integEdit?.[k.id]?.value ?? k.value;
     const radio = (id, label) => {
       const r = el('input', { type: 'radio', name, value: id });
-      r.checked = cur[k.id] === id;
-      r.addEventListener('change', () => { edit()[k.id] = id; trackSetting(integEdit,'연동 · '+k.name,label); integMsg = null; drawIntegrations(box); });
+      r.checked = selected === id;
+      r.addEventListener('change', () => edit(k.id, id, k.value, '연동 · '+k.name, label));
       return el('label', null, r, ' ', label);
     };
-    const chosen = k.options.find(o => o.id === cur[k.id]);
+    const chosen = k.options.find(o => o.id === selected);
     const right = el('div', null,
       el('div', null, ...k.options.map(o => radio(o.id, o.name)), radio('none', '없음'),
         ...(k.planned || []).map(x => el('span', { class: 'planned', title: '아직 연결 코드가 없습니다.' }, `${x} (지원 예정)`))),
@@ -2506,25 +2625,56 @@ function drawIntegrations(box) {
     if (chosen && chosen.inbox.length) {
       right.append(el('div', { class: 'small', style: 'margin-top:4px' }, '인박스에서 읽기: ', ...chosen.inbox.map(s => {
         const c = el('input', { type: 'checkbox' });
-        c.checked = cur.inbox[s.id] !== false;
-        c.addEventListener('change', () => { edit().inbox[s.id] = c.checked; trackSetting(integEdit,'인박스 · '+s.name,c.checked); integMsg = null; drawIntegrations(box); });
+        const field = 'inbox.' + s.id;
+        c.checked = integEdit?.[field]?.value ?? s.on;
+        c.addEventListener('change', () => edit(field, c.checked, s.on, '인박스 · '+s.name, c.checked));
         return el('label', { style: 'margin-right:12px' }, c, ' ', s.name);
       })));
     } else if (!chosen && ['mail', 'chat', 'docs'].includes(k.id)) right.append(el('div', { class: 'small' }, '인박스가 이 종류의 출처를 읽지 않습니다.'));
     card.append(el('div', { class: 'integ-kind' }, el('b', null, k.name), right));
   }
   const save = el('button', { class: 'btn', type: 'button' }, '저장');
-  save.disabled = !integEdit && v.saved;
+  save.disabled = !!integPending || (!integEdit && v.saved);
   const msg = el('span', { class: 'msg' + (integMsg && integMsg.err ? ' err' : '') }, integMsg ? integMsg.text : integEdit ? '저장하지 않은 변경이 있습니다.' : '');
   save.addEventListener('click', async () => {
+    if (integPending) return;
+    const submitted = integEdit || {};
+    // Never give an older selection the revision of another field.
+    const revisions = new Set(Object.values(submitted).map(change => change.revision));
+    if (revisions.size > 1) {
+      integMsg = { text: '편집 중 설정이 바뀌었습니다. 되돌리기를 누른 뒤 변경할 항목을 다시 선택하세요.', err: true };
+      drawIntegrations(box);
+      return;
+    }
+    const payload = { codeRevision: revisions.size ? [...revisions][0] : v.revision };
+    for (const [field, change] of Object.entries(submitted)) {
+      if (field.startsWith('inbox.')) (payload.inbox ??= {})[field.slice(6)] = change.value;
+      else payload[field] = change.value;
+    }
+    integPending = submitted;
     save.disabled = true; msg.className = 'msg'; msg.textContent = '저장하는 중입니다.';
     try {
-      const r = await fetch('/api/integrations', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Decision-Page': '1' }, body: JSON.stringify(integEdit || cur) });
+      const r = await fetch('/api/integrations', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Decision-Page': '1' }, body: JSON.stringify(payload) });
       const out = await r.json();
       if (!r.ok) throw new Error(out.error || '저장하지 못했습니다.');
-      integEdit = null; integMsg = { text: '저장했습니다. 인박스는 다음 수집부터 켜진 출처만 읽습니다.' };
+      const remaining = {};
+      for (const [field, change] of Object.entries(integEdit || {})) {
+        if (change === submitted[field]) continue;
+        // Only advance edits made against this write's predecessor to its receipt.
+        remaining[field] = change.revision === payload.codeRevision && out.integrations?.revision
+          ? { ...change, revision: out.integrations.revision } : change;
+      }
+      const completed = integEdit === submitted || (!integEdit && !Object.keys(submitted).length);
+      setDraft(remaining);
+      integMsg = completed ? { text: '저장했습니다. 인박스는 다음 수집부터 켜진 출처만 읽습니다.' } : null;
       await load(true);
-    } catch (e) { integMsg = { text: e.message, err: true }; drawIntegrations(box); }
+    } catch (e) {
+      if (integEdit === submitted || !Object.keys(submitted).length) integMsg = { text: e.message, err: true };
+    } finally {
+      integPending = null;
+      integKey = '';
+      drawIntegrations(box);
+    }
   });
   const cancel = integEdit ? el('button', { class: 'linkbtn', type: 'button', onclick: () => { integEdit = null; integMsg = null; drawIntegrations(box); } }, '되돌리기') : null;
   card.append(el('div', { class: 'row' }, save, cancel, msg));
@@ -2562,6 +2712,15 @@ function applyTabs(s) {
 }
 let tabSaving=false;
 let tabEdit = null; let tabMsg = null; let tabKey = '';
+function tabScope() {
+  return managed ? {run:managed.run,generation:managed.generation} : {workspace:workspaceId||'default'};
+}
+function sameTabSave(latest,body,draft) {
+  return latest?.saved===true && typeof latest.revision==='string' && /^[0-9a-f]{64}$/.test(latest.revision) &&
+    latest.revision!==body.baseRevision && latest.saveId===body.saveId &&
+    Object.hasOwn(latest,'workTypes')===Object.hasOwn(draft,'workTypes') &&
+    ['start','order','hidden','workTypes'].every(k=>JSON.stringify(latest[k])===JSON.stringify(draft[k]));
+}
 function drawTabSettings(box) {
   if (!box) return;
   const s = lastState;
@@ -2569,28 +2728,50 @@ function drawTabSettings(box) {
   const key = JSON.stringify([s.tabs, tabEdit, tabMsg, prTabOn(s)]);
   if (key === tabKey && box.firstChild) return;
   tabKey = key;
-  const cur = tabEdit || { baseRevision:s.tabs.revision, start: TABS.includes(s.tabs.start) ? s.tabs.start : 'home', hidden: [...s.tabs.hidden], order: tabOrder(s.tabs.order) };
-  const edit = () => (tabEdit = tabEdit || JSON.parse(JSON.stringify(cur)));
+  const cur = tabEdit || {scope:tabScope(),baseRevision:s.tabs.revision,start:s.tabs.start,
+    hidden:[...s.tabs.hidden],order:[...s.tabs.order],
+    ...(s.tabs.workTypes ? {workTypes:[...s.tabs.workTypes]} :
+      !s.tabs.saved && s.tabs.revision ? {workTypes:['general'],workChanged:true} : {})};
+  const edit = () => (tabEdit ||= structuredClone(cur));
+  const visibleOrder = tabOrder(cur.order);
+  const first = TABS.includes(cur.start) ? cur.start : 'home';
   const label = t => { const b = document.querySelector(`nav.tabs .tab[data-tab="${t}"]`); return b ? b.firstChild.textContent.trim() : t; };
   const redraw = () => { tabMsg = null; drawTabSettings(box); };
-  const rows = cur.order.map((t, i) => {
+  const rows = visibleOrder.map((t, i) => {
     const up = el('button', { class: 'btn', type: 'button', 'aria-label': `${label(t)} 위로` }, '↑');
     const down = el('button', { class: 'btn', type: 'button', 'aria-label': `${label(t)} 아래로` }, '↓');
-    up.disabled = i === 0; down.disabled = i === cur.order.length - 1;
-    const move = d => { const o = edit().order; [o[i], o[i + d]] = [o[i + d], o[i]]; redraw(); };
+    up.disabled = i === 0; down.disabled = i === visibleOrder.length - 1;
+    const move = d => { const o = edit().order = [...visibleOrder]; [o[i], o[i + d]] = [o[i + d], o[i]]; redraw(); };
     up.addEventListener('click', () => move(-1)); down.addEventListener('click', () => move(1));
     const vis = el('input', { type: 'checkbox' });
     vis.checked = !cur.hidden.includes(t); vis.disabled = TAB_LOCKED.includes(t);
-    vis.addEventListener('change', () => { const e = edit(); e.hidden = vis.checked ? e.hidden.filter(x => x !== t) : [...e.hidden, t]; if (!vis.checked && e.start === t) e.start = 'home'; redraw(); });
+    vis.addEventListener('change', () => { const e = edit(); e.hidden = vis.checked ? e.hidden.filter(x => x !== t) : [...e.hidden, t]; if (!vis.checked && e.start === t) e.start = ''; redraw(); });
     const st = el('input', { type: 'radio', name: 'tab-start', value: t });
-    st.checked = cur.start === t; st.disabled = cur.hidden.includes(t);
-    st.addEventListener('change', () => { edit().start = t; redraw(); });
-    const note = TAB_LOCKED.includes(t) ? '숨길 수 없음' : t === 'myprs' && !prTabOn(s) ? '코드 저장소 연동이 "없음"이라 보이지 않음' : '';
+    st.checked = first === t; st.disabled = cur.hidden.includes(t);
+    st.addEventListener('change', () => { edit().start = t==='home'?'':t; redraw(); });
+    const note = TAB_LOCKED.includes(t) ? '숨길 수 없음' : t === 'myprs' && !prTabOn(s) ? '업무 선택과 코드 저장소 연결을 확인하세요' : '';
     return el('tr', null, el('td', null, up, ' ', down), el('td', null, label(t)),
       el('td', null, el('label', null, vis, ' 보이기')), el('td', null, el('label', null, st, ' 처음 열기')), el('td', { class: 'small' }, note));
   });
   const save = el('button', { class: 'btn', type: 'button' }, '저장');
-  save.disabled = !tabEdit;
+  const work = el('fieldset', null, el('legend',null,'업무 선택'),
+    el('p',{class:'small'}, !cur.baseRevision ? '설정 파일을 확인할 수 없어 저장할 수 없습니다.' :
+      !cur.workTypes ? '기존 설정은 미선택입니다. 선택하지 않으면 그대로 유지합니다.' :
+      '여러 업무를 선택할 수 있습니다. 새 작업에 지침을 추가하며 연결이나 권한은 바뀌지 않습니다.'));
+  for (const [value,name] of Object.entries({general:'일반',development:'개발',design:'디자인',planning:'기획/관리'})) {
+    const input=el('input',{type:'checkbox',name:'workTypes',value});
+    input.checked=!!cur.workTypes?.includes(value);
+    input.addEventListener('change',()=>{
+      const draft=edit();
+      draft.workChanged=true;
+      draft.workTypes=input.checked?[...(draft.workTypes||[]),value]:draft.workTypes.filter(k=>k!==value);
+      redraw();
+      box.querySelector('input[name=workTypes][value='+value+']')?.focus();
+    });
+    work.append(el('label',null,input,' '+name+' '));
+  }
+  if(cur.workTypes?.length===0) work.append(el('p',{role:'alert'},'업무를 하나 이상 선택하세요.'));
+  save.disabled = (!tabEdit && !cur.workChanged) || !cur.baseRevision || cur.workTypes?.length===0;
   const msg = el('span', { class: 'msg' + (tabMsg && tabMsg.err ? ' err' : '') }, tabMsg ? tabMsg.text : tabEdit ? '저장하지 않은 변경이 있습니다.' : '');
   save.addEventListener('click', async () => {
     save.disabled = true; msg.className = 'msg'; msg.textContent = '저장하는 중입니다.';
@@ -2598,20 +2779,26 @@ function drawTabSettings(box) {
     tabSaving=true;
     box.inert=true;
     try {
-      const body = { baseRevision:tabEdit.baseRevision,saveId:crypto.randomUUID(),start: tabEdit.start === 'home' ? '' : tabEdit.start, hidden: tabEdit.hidden.filter(t => !TAB_LOCKED.includes(t)), order: tabEdit.order };
+      const draft=structuredClone(edit());
+      const {baseRevision,start,hidden,order}=draft;
+      const body={baseRevision,saveId:crypto.randomUUID(),start,hidden,order,
+        ...(draft.workChanged && {workTypes:draft.workTypes})};
+      const uncertain='저장 결과를 확인할 수 없습니다. 입력은 유지했습니다.';
       let r,out;
       try {
-        r = await fetch('/api/settings/tabs', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Decision-Page': '1' }, body: JSON.stringify(body) });
+        r=await fetch('/api/settings/tabs',{method:'POST',headers:{'Content-Type':'application/json','X-Decision-Page':'1'},body:JSON.stringify(body)});
         out=await r.json();
         if(r.status>=500) throw Error();
       } catch {
-        const latest=(await (await fetch('/api/state')).json()).tabs;
-        if(!latest?.revision || latest.revision===body.baseRevision || latest.saveId!==body.saveId ||
-           ['start','order','hidden'].some(k=>JSON.stringify(latest[k])!==JSON.stringify(body[k])))
-          throw Error('저장 결과를 확인할 수 없습니다. 입력은 유지했습니다.');
-        r={ok:true};
+        if(managed && out?.receipt!=='committed') throw Error(uncertain);
+        r=null;
       }
-      if (!r.ok) throw new Error(r.status===409?'저장 충돌이 발생했습니다. 되돌리기를 누르고 최신 설정을 확인하세요.':out.error || '저장하지 못했습니다.');
+      if (r && !r.ok) throw Error(r.status===409?'저장 충돌이 발생했습니다. 되돌리기를 누르고 최신 설정을 확인하세요.':out.error || '저장하지 못했습니다.');
+      if (r && (!out.ok || !sameTabSave(out.tabs,body,draft))) throw Error(uncertain);
+      const state=await fetch('/api/state');
+      if(!state.ok || !sameTabSave((await state.json()).tabs,body,draft)) throw Error(uncertain);
+      if(managed?.locked || JSON.stringify(tabScope())!==JSON.stringify(draft.scope) ||
+         JSON.stringify(tabEdit)!==JSON.stringify(draft)) return;
       tabEdit = null; tabMsg = { text: '저장했습니다. 처음 열리는 탭은 주소에 #탭 이름 없이 페이지를 열 때 적용됩니다.' };
       await load(true);
     } catch (e) { tabMsg = { text: e.message, err: true }; drawTabSettings(box); }
@@ -2620,7 +2807,7 @@ function drawTabSettings(box) {
   const cancel = tabEdit ? el('button', { class: 'linkbtn', type: 'button', onclick: () => { tabEdit = null; redraw(); } }, '되돌리기') : null;
   box.replaceChildren(el('div', { class: 'card' },
     el('p', { class: 'small', style: 'margin-top:0' }, '주 메뉴는 고정입니다. 리포트와 더보기 안의 순서는 ↑·↓ 버튼으로 바꿉니다. 설정은 이 PC의 settings/tabs.json에만 저장되고 배포 zip에 들어가지 않습니다.'),
-    el('table', { class: 'tabset' }, el('tbody', null, ...rows)),
+    work, el('table', { class: 'tabset' }, el('tbody', null, ...rows)),
     el('div', { class: 'row' }, save, cancel, msg)));
 }
 // 메인에는 PR을 한 줄 링크로만 둔다. 목록은 PR 탭에 있다.
@@ -2640,7 +2827,11 @@ function drawMainLinks(s) {
   };
   const on = tabOn('myprs', s); // 연동(prTabOn)과 탭 설정의 숨김을 함께 본다 (AP-37)
   if (tabOn('mine',s)) box.append(link('내 할 일 검색·보류 목록 →','mine'));
-  if (!on) { if (currentTab === 'myprs') show('decisions'); return; }
+  if (!on) {
+    clearDevelopment();
+    if (currentTab === 'myprs') show('decisions');
+    return;
+  }
   const n = mine.prN || 0;
   document.getElementById('myprs-count').textContent = n ? String(n) : '';
   const parts = [`처리 필요 PR ${n}개`];
@@ -2650,8 +2841,7 @@ function drawMainLinks(s) {
   box.append(line);
   // AP-33의 "머지했지만 배포 안 된 변경" 목록 자리. AP-33이 들어오면(s.deploy가 있으면) 자리 안내를 지운다.
   const slot = document.getElementById('deploy-slot');
-  slot.replaceChildren(...(s.deploy ? [] : [el('h2', null, '머지했지만 배포 안 된 변경'),
-    el('div', { class: 'card' }, el('p', { class: 'empty' }, '배포 확인(AP-33)이 들어오면 이 자리에 나옵니다.'))]));
+  slot.replaceChildren();
 }
 function drawMyPrs(s) {
   const box = document.getElementById('myprs'); box.replaceChildren();
@@ -2778,7 +2968,7 @@ function bindCompletion(go,msg,{p,t,x,key},d,home=false) {
 }
 function drawTodos(s) {
   const box = document.getElementById('todos'); box.replaceChildren();
-  const nowMs = s.generatedAt ? new Date(s.generatedAt).getTime() : Date.now();
+  const nowMs = Date.now();
   const days = todoShowDays();
   todoDaysSel.value = String(days);
   const list = [];
@@ -3180,7 +3370,29 @@ function drawRequestLog(s) {
 }
 // 하루 리포트 탭의 "끝난 작업 기록": 작업 현황 그림에 없는 끝난 작업(서버의 doneLog). 최근에 끝난 것이 위에 온다 (AP-31).
 let doneLogKey = '';
-function drawDoneLog(s) {
+async function queryHistory(kind,q,s){
+  const response=await fetch('/api/state?kind='+kind+'&q='+encodeURIComponent(q));
+  const result=await response.json();
+  if(!response.ok || !s?.version || s.version!==lastState?.version || result.version!==s.version || managed?.locked) throw Error();
+  return result;
+}
+let searchSeq=0;
+const historySearch=document.getElementById('history-search');
+historySearch.querySelector('input').onkeydown=e=>{
+  if(e.key==='Enter' && !e.isComposing) historySearch.querySelector('button').click();
+};
+historySearch.querySelector('button').onclick=async()=>{
+  const [select,input]=historySearch.children,kind=select.value,seq=++searchSeq;
+  const box=document.getElementById('history-results');
+  box.textContent='검색 중';
+  try{
+    const {rows,counts}=await queryHistory(kind,input.value.trim(),lastState);
+    if(seq!==searchSeq) return;
+    box.replaceChildren(el('p',null,rows.length+'건 · '+Object.entries(counts).map(([k,n])=>k+' '+n+'건').join(' · ')),
+      ...rows.map(r=>el('p',null,[r.project,r.id,r.title].join(' · '),kind==='decision'?historyDetail(r.id):null)));
+  } catch {if(seq===searchSeq) box.textContent='결과를 확인하지 못했습니다. 다시 검색해 주세요.';}
+};
+async function drawDoneLog(s) {
   if (logFilter.hidden) onlyUnread=false;
   const all = onlyUnread ? unreadCards() : s.doneLog;
   logFilter.textContent=onlyUnread ? '이전 기록 전체 보기' : boardFilter.textContent+' 보기';
@@ -3202,7 +3414,20 @@ function drawDoneLog(s) {
   // 찾는 말이 프로젝트 이름이나 작업 번호와 똑같으면 그것만 고른다. 그림의 링크가 이렇게 넣는다(AP-3이 AP-30까지 고르지 않게).
   const lc = v => String(v || '').toLowerCase();
   const exact = q && all.some(x => lc(x.project) === q || lc(x.id) === q);
-  const rows = !q ? all : exact ? all.filter(x => lc(x.project) === q || lc(x.id) === q) : all.filter(x => [x.project, x.id, x.title].some(v => lc(v).includes(q)));
+  let rows = !q ? all : exact ? all.filter(x => lc(x.project) === q || lc(x.id) === q) : all.filter(x => [x.project, x.id, x.title].some(v => lc(v).includes(q)));
+  if(q && !onlyUnread && s.version){
+    box.replaceChildren();count.textContent='확인 중';
+    try {
+      const result=await queryHistory('doneLog',q,s);
+      if(doneLogKey!==key) return;
+      if(result.total!==all.length || result.rows.length!==rows.length ||
+        result.rows.some((r,i)=>r.project!==rows[i].project || r.id!==rows[i].id)) throw Error();
+      rows=result.rows.map((r,i)=>({...rows[i],...r}));
+    } catch {
+      if(doneLogKey===key){doneLogKey='';count.textContent='건수 미확인';}
+      return;
+    }
+  }
   count.textContent = q ? `${rows.length}개 / 전체 ${all.length}개` : `${all.length}개`;
   const FROM = { reports: '상태 기록', ledger: '장부 날짜' };
   box.replaceChildren(rows.length ? el('div', { class: 'scroll tlog', style: 'max-height:60vh' }, el('table', null,
@@ -3224,10 +3449,13 @@ function openDoneLog(project,unread=false) {
   h.scrollIntoView({ behavior: calm() ? 'auto' : 'smooth', block: 'start' });
   setTimeout(() => h.scrollIntoView({ block: 'start' }), 600); // 리포트 표가 늦게 그려져 위치가 바뀌면 다시 맞춘다.
 }
-async function postRequest(text) {
-    const r = await fetch('/api/request', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Decision-Page': '1' }, body: JSON.stringify({ text }) });
+const attempts=new WeakMap();
+async function postRequest(text,owner) {
+    if(attempts.get(owner)?.text!==text) attempts.set(owner,{text,requestId:crypto.randomUUID()});
+    const r = await fetch('/api/request', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Decision-Page': '1' }, body: JSON.stringify(attempts.get(owner)) });
     const out = await r.json();
     if (!r.ok) throw new Error(out.error || '보내지 못했습니다.');
+    attempts.delete(owner);
     return out;
 }
 const composer=document.getElementById('composer'), composeStatus=document.getElementById('compose-status');
@@ -3274,7 +3502,7 @@ async function sendRequest() {
   sending=true; go.disabled=true; ta.readOnly=true; composeStatus.textContent='보내는 중입니다.';
   let receipt;
   try {
-    const out=await postRequest(text);
+    const out=await postRequest(text,ta);
     receipt=out.notify;
     if (ta.value.trim()===text) { ta.value=''; ta.style.height=''; }
     reqMsg={text:out.notify.sent?'CoS에 전달했습니다. 더보기의 지시 기록에서 확인하세요.':'지시를 기록했습니다. '+out.notify.reason,err:false};
@@ -3534,10 +3762,94 @@ function homeItems(s,views) {
 }
 const homeBox=document.getElementById('inbox'), filters=document.getElementById('filters');
 const homeStatus=document.getElementById('home-status'), composers=new Map();
+const queue=document.getElementById('handoffs'), seenHandoffs=new Map();
+const waitGroup=document.getElementById('wait-group'), waitOrder=document.getElementById('wait-order');
+const waitList=document.getElementById('wait-list'), resultSearch=document.getElementById('result-search');
+let waitKey='';
+function waitItems(s) {
+  const items=new Map(), decisions=new Map();
+  for (const d of s.decisions.filter(decOpen)) {
+    const id=cardKey(d.project,d.task);
+    if (!decisions.has(id)) decisions.set(id,[]);
+    decisions.get(id).push(d.id);
+  }
+  for (const p of s.projects) for (const t of p.tasks) {
+    if (t.status!=='외부 대기') continue;
+    const id=cardKey(p.name,t.id), reason=(t.waiting||'').trim();
+    // Only explicit responsibility counts. A mention in the next action is insufficient.
+    const actor=reason.split(/[\s:·(,]/)[0];
+    const group=({'사용자':'사용자','본인':'사용자','고객':'고객/외부','고객사':'고객/외부','외부':'고객/외부','고객/외부':'고객/외부','일정':'일정','선행':'선행 작업','내부':'내부 검토'})[actor];
+    const who=/^(?:사용자|본인).*(?:고객|외부).*회신 대기/.test(reason) ? '고객/외부' :
+      /^(?:사용자|본인)\s*(?:및|또는|,|· 고객과)/.test(reason) ? '미확인' :
+      /^(?:사용자|본인)\s*(?:아님|여부|미확인|불명)/.test(reason) ? '미확인' :
+      typeof group==='string' ? group : '미확인';
+    const next=(t.next||'').trim();
+    const active=(t.todos||[]).filter(x=>!x.done && !x.held);
+    const due=active.map(x=>x.due).filter(Boolean).sort()[0];
+    const since=reason.match(/대기 시작\s*(\d{4}-\d\d-\d\d)/)?.[1];
+    const token=JSON.stringify([reason,next]);
+    if (who!=='사용자') seenHandoffs.delete(id);
+    const merged=tabOn('myprs',s) && (t.prStates||[]).length ?
+      (t.prStates.filter(pr=>pr.state==='MERGED').map(pr=>pr.label).join(', ')||'미확인') : '';
+    items.set(id,{id,p,t,merged,decisions:decisions.get(id)||[],who,reason,next,token,since,due,hasTodo:!!active.length,
+      fresh:who==='사용자' && seenHandoffs.get(id)!==token});
+  }
+  for (const id of seenHandoffs.keys()) if (!items.has(id)) seenHandoffs.delete(id);
+  return [...items.values()];
+}
+function drawWaits(s) {
+  const items=waitItems(s);
+  const fresh=items.filter(w=>w.fresh).length;
+  queue.hidden=!items.length;
+  queue.querySelector('summary').textContent='인계와 대기 '+items.length+'건 · 사용자 대기 '+items.filter(w=>w.who==='사용자').length+'건 · 새 인계 '+fresh+'건';
+  const order=waitOrder.value;
+  const list=items.filter(w=>(!waitGroup.value || w.who===waitGroup.value) &&
+    (order!=='noDue'||!w.due) && (order!=='noTodo'||!w.hasTodo) && (order!=='new'||w.fresh));
+  if (order==='old') list.sort((a,b)=>(a.since||'~').localeCompare(b.since||'~'));
+  if (!queue.open) { waitKey=''; waitList.replaceChildren(); return; }
+  const key=JSON.stringify([tabOn('decisions',s),list.map(w=>[w.id,w.t.title,w.token,w.fresh,w.due,w.hasTodo,w.merged,w.decisions])]);
+  if (key===waitKey) return;
+  waitKey=key;
+  const previous=document.activeElement, idx=[...waitList.children].indexOf(previous.closest('article'));
+  waitList.replaceChildren(...list.map(({id,p,t,merged,decisions,who,reason,next,token,since,due,fresh})=>{
+    const stage=/단계\s*[:·]\s*[^|\s]/.test(reason);
+    const card=el('article',{class:'card',tabindex:'-1'},
+      el('div',{class:'tag'},[fresh?'새 인계':who==='사용자'?'인계 확인함':'대기',p.name,t.id,t.status].join(' · ')),
+      el('strong',null,t.title),
+      el('div',null,'대기 대상 · '+who+' ｜ '+(reason && reason!=='없음'?reason:'이유 미확인')),
+      el('div',null,'다음 행동 · '+(next||'미확인')),
+      merged ? el('div',{class:'small'},'개발 병합 · '+merged+' ｜ 운영 배포 · 미확인') : null,
+      stage ? null : el('div',{class:'small'},'세부 단계 미확인'),
+      el('div',{class:'small'},(since?'대기 시작 '+since:'대기 시작 미확인')+' · '+(due?'가장 빠른 기한 '+due:'등록된 기한 없음')));
+    for (const decision of decisions) card.append(el('button',{class:'btn',onclick:()=>{
+      queue.open=false;
+      openInbox('결정');
+      const head=homeBox.querySelector('[data-dec="'+CSS.escape(decision)+'"] .dhead');
+      head?.focus();
+      head?.scrollIntoView({block:'center'});
+    }},'결정 '+decision));
+    if (tabOn('decisions',s)) card.append(el('button',{class:'btn',onclick:()=>{
+      if (idleProjects(lastState).has(p.name)) idleOpen=true;
+      jumpTo('decisions',taskKey(p,t));
+    }},'작업 보기'));
+    if (fresh) card.append(el('button',{class:'btn',onclick:()=>{
+      seenHandoffs.set(id,token);
+      drawWaits(lastState);
+    }},'인계 확인'));
+    return card;
+  }));
+  document.getElementById('wait-count').textContent='작업 '+list.length+'건';
+  if (idx>=0) (waitList.children[idx]||waitGroup).focus();
+}
+queue.ontoggle=()=>{ if (!queue.hidden && lastState) drawWaits(lastState); };
+waitGroup.onchange=waitOrder.onchange=()=>drawWaits(lastState);
+resultSearch.oninput=()=>drawHome(lastState);
+document.getElementById('home-compose').onclick=openComposer;
 let homeFilter='전체', homeKey='';
 function homeFeedback(text) { document.getElementById('home-feedback').textContent=text; }
-for (const type of ['전체','결정','할 일','PR','새 결과']) {
+for (const type of ['전체','결정','할 일','PR','새 결과','확인한 결과']) {
   filters.append(el('button',{class:'btn',type:'button','data-kind':type,onclick:()=>{
+    queue.open=false;
     homeFilter=type;
     drawHome(lastState);
   }},type));
@@ -3550,6 +3862,16 @@ function acknowledgeBatch(snapshot) {
 }
 ackAll.onclick=()=>{
   const snapshot=unreadCards();
+  const dialog=document.getElementById('ack-review');
+  dialog.querySelector('ul').replaceChildren(...snapshot.map(v=>el('li',null,v.project+' · '+v.id+' '+v.title)));
+  dialog.querySelector('.btn').onclick=()=>dialog.close();
+  dialog.querySelector('.go').onclick=()=>{
+    dialog.close();
+    markResults(snapshot);
+  };
+  dialog.showModal();
+};
+function markResults(snapshot) {
   const n=acknowledgeBatch(snapshot);
   homeFeedback('새 결과 '+n+'건을 이 브라우저에서 확인했습니다.'+(n<snapshot.length?' 저장하지 못한 결과는 남겨 두었습니다.':''));
   drawGraphSum(lastState);
@@ -3560,7 +3882,8 @@ ackAll.onclick=()=>{
 filters.hidden=true;
 function homeError() {
   homeKey='';
-  filters.hidden=ackAll.hidden=true;
+  document.getElementById('ack-review').close();
+  filters.hidden=ackAll.hidden=queue.hidden=resultSearch.hidden=true;
   homeFeedback('');
   homeBox.replaceChildren();
   homeStatus.replaceChildren('목록을 불러오지 못했습니다. ',el('button',{class:'btn',onclick:()=>load(true)},'다시 시도'));
@@ -3625,7 +3948,7 @@ function followUp(v) {
     sync();
     status.textContent='보내는 중입니다.';
     try {
-      const out=await postRequest('['+v.project+' / '+v.id+'] 추가 요청 — '+input.value.trim());
+      const out=await postRequest('['+v.project+' / '+v.id+'] 추가 요청 — '+input.value.trim(),input);
       homeFeedback(out.notify.sent?'추가 요청을 CoS에 전달했습니다.':'추가 요청을 기록했습니다. '+out.notify.reason);
       composers.delete(v.marker);
       box.remove();
@@ -3665,8 +3988,8 @@ function homeResult(v) {
     more.hidden=true;
     composers.get(v.marker).input.focus();
   },true)},'추가 요청');
-  const card=el('article',{class:'card'},el('div',{class:'tag'},['새 결과',v.project,v.day].filter(Boolean).join(' · ')),
-    el('div',{class:'q'},v.title),el('div',null,v.summary),detail,el('div',{class:'row'},more,ack));
+  const card=el('article',{class:'card'},el('div',{class:'tag'},[v.unread?'새 결과':'확인한 결과',v.project,v.id,v.day].filter(Boolean).join(' · ')),
+    el('div',{class:'q'},v.title),el('div',null,v.summary),detail,el('div',{class:'row'},more,v.unread?ack:null));
   card.refreshDetail=detail.ontoggle=()=>{
     const live=cardViews.get(cardKey(v.project,v.id));
     if (detail.open && live?.identity===v.identity && detail.snapshot!==JSON.stringify(live.lines)) {
@@ -3679,8 +4002,18 @@ function homeResult(v) {
 function drawHome(s,reset=false) {
   if (homeFilter==='PR' && !tabOn('myprs',s)) homeFilter='전체';
   const {rows,complete,hiddenTodos}=homeItems(s,cardViews);
+  const total=rows.size;
+  drawWaits(s);
+  const history=homeFilter==='확인한 결과', results=history||homeFilter==='새 결과';
+  resultSearch.hidden=!history;
+  const query=resultSearch.value.trim().toLowerCase();
+  const checked=[...cardViews.values()].filter(v=>v.marker&&!v.unread);
+  if (history) for (const v of checked) {
+    if ([v.project,v.id,v.title,v.summary].join(' ').toLowerCase().includes(query))
+      rows.set(v.marker,{type:'확인한 결과',v,stamp:'checked/'+v.identity});
+  }
   drawHomeLater(hiddenTodos);
-  const key=JSON.stringify([homeFilter,tabOn('myprs',s),complete,[...rows].map(([id,r])=>[id,r.stamp]),[...composers].map(([id,c])=>[id,c.valid()])]);
+  const key=JSON.stringify([homeFilter,checked.length,tabOn('report',s),tabOn('myprs',s),complete,[...rows].map(([id,r])=>[id,r.stamp]),[...composers].map(([id,c])=>[id,c.valid()])]);
   if (key===homeKey && !reset) {
     for (const open of homeBox.querySelectorAll('article details[open]')) open.closest('article').refreshDetail?.();
     return;
@@ -3692,9 +4025,9 @@ function drawHome(s,reset=false) {
   ackAll.hidden=!['전체','새 결과'].includes(homeFilter) || !unreadCards().length;
   for (const b of filters.children) {
     const kind=b.dataset.kind;
-    const count=kind==='전체'?rows.size:[...rows.values()].filter(r=>r.type===kind).length;
+    const count=kind==='전체'?total:kind==='확인한 결과'?checked.length:[...rows.values()].filter(r=>r.type===kind).length;
     b.hidden=kind==='PR' && !tabOn('myprs',s);
-    b.textContent=kind+' '+(!complete && ['전체','새 결과'].includes(kind)?'미확인':count);
+    b.textContent=(kind==='전체'?'전체 항목':kind)+' '+(!complete && ['전체','새 결과','확인한 결과'].includes(kind)?'미확인':count);
     b.setAttribute('aria-pressed',String(kind===homeFilter));
   }
   // 바뀌지 않은 카드는 그대로 두어 입력 중 커서와 키보드 초점을 보존한다.
@@ -3708,7 +4041,7 @@ function drawHome(s,reset=false) {
       card.dataset.item=id;
       card.stamp=row.stamp;
     }
-    card.hidden=homeFilter!=='전체' && homeFilter!==row.type;
+    card.hidden=homeFilter!=='전체' && homeFilter!==row.type && !(results && row.d);
     if (row.v) {
       card.querySelector('.go').hidden=composers.has(id);
       card.refreshDetail();
@@ -3716,6 +4049,7 @@ function drawHome(s,reset=false) {
     items.push(card);
     if (card===old.get(id)) old.delete(id);
   }
+  if (results) items.sort((a,b)=>Number(!rows.get(a.dataset.item).v)-Number(!rows.get(b.dataset.item).v));
   // 확인한 결과는 집계에서 빼고 미전송 초안만 따로 남긴다.
   for (const [id,c] of composers) {
     c.sync();
@@ -3739,6 +4073,16 @@ function drawHome(s,reset=false) {
   else if (!items.length) {
     homeStatus.append('지금 확인할 항목이 없습니다.');
   } else if (items.every(c=>c.hidden)) homeStatus.append('선택한 항목이 없습니다.');
+  if (results) {
+    if (tabOn('report',s)) homeStatus.append(el('button',{class:'linkbtn',onclick:()=>openDoneLog('')},'이전 작업 기록 찾기'));
+    if (!items.some(c=>!c.hidden && rows.get(c.dataset.item)?.v)) homeStatus.append('표시할 결과가 없습니다. ');
+    const first=items.find(c=>rows.get(c.dataset.item)?.d);
+    if (first) homeStatus.prepend(el('button',{class:'linkbtn',onclick:()=>{
+      first.tabIndex=-1;
+      first.focus();
+      first.scrollIntoView({block:'start'});
+    }},'남은 결정으로 이동'));
+  }
   homeKey=key;
   if (inside && currentTab==='home') {
     if (!focus.isConnected) filters.querySelector('[aria-pressed=true]').focus();
@@ -3770,7 +4114,7 @@ function render(s) {
   drawRequests(s);
 
   // 답한 결정 목록은 하루 리포트 탭의 "그날 답한 결정"에 있다. 여기서는 PM에 전달하지 못한 답만 알린다.
-  const failed = done.filter(d => notices[d.id] && notices[d.id].includes('전달하지 못했습니다')).map(d => d.id);
+  const failed = (s.closedIds?.slice().reverse() || done.map(d=>d.id)).filter(id=>notices[id]?.includes('전달하지 못했습니다'));
   document.getElementById('answered-note').textContent = (failed.length ? `답을 저장했지만 PM에 전달하지 못한 결정: ${failed.join(', ')}. ` : '')
     + '답한 결정은 하루 리포트 탭에서 날짜별로 봅니다.';
 }
@@ -4269,7 +4613,7 @@ function show(name) {
   applyTabs(lastState);
   if (lastState && name==='home') drawHome(lastState,previous!==name);
   if (lastState && previous!==name) {
-    if (name==='decisions' || name==='mine') render(lastState);
+    if (name==='mine') render(lastState);
   }
   TABS.forEach(t => { document.getElementById('p-' + t).hidden = t !== name; });
   document.querySelectorAll('.tab').forEach(b => b.setAttribute('aria-selected', String(b.dataset.tab === name)));
@@ -4279,7 +4623,7 @@ function show(name) {
   // 운영·설정 탭의 역할 배지는 모델 버전을 세션 값에서 읽는다. 아직 받은 적이 없으면 한 번 받는다 (AP-74).
   if (name === 'more' && !lastRes) loadResources();
   // 작업 현황 그림의 워커 아이콘도 /api/resources 값으로 붙인다. 이 탭에서도 주기적으로 받아 오고, 워커 표시가 바뀔 때만 다시 그린다 (AP-24).
-  if (name === 'decisions') { if (lastState) drawGraph(lastState); graphRes(); resTimer = setInterval(graphRes, 15000); }
+  if (name === 'decisions') { if (lastState) drawGraph(lastState,true); graphRes(); resTimer = setInterval(graphRes, 15000); }
   if (name === 'report') { loadReport(); if (lastState) drawDoneLog(lastState); }
   if (name === 'alerts' && lastState) drawAlerts(lastState, true);
   if (name === 'reqlog' && lastState) drawRequestLog(lastState);
@@ -4613,11 +4957,11 @@ const BOARD_COLS = ['내 확인', '진행 중', '대기', '외부 대기', '완�
 const boardIcons = ['wait', 'run', 'can', 'ext', 'done'];
 // 현황의 "내 확인 필요"와 넷째 줄 "할 일 N건"은 내 할 일 첫 화면에 보이는 일만 센다 (AP-76).
 // 완료를 누른 일, PM 처리 중(보류), 기다리는 중, 기한이 멀어 숨긴 일(todoClass, AP-71)은 세지 않는다.
-const shownTodos = (t, nowMs = Date.now()) => t.status === '끝남' ? [] : (t.todos || []).filter(x => !x.done && todoClass(t, x, nowMs, todoShowDays()) === 'today');
+const shownTodos = (t, nowMs = Date.now(), days = todoShowDays()) => t.status === '끝남' ? [] : (t.todos || []).filter(x => !x.done && todoClass(t, x, nowMs, days) === 'today');
 const openTodos = t => shownTodos(t).length;
-function boardColumn(t) {
+function boardColumn(t, count = openTodos(t)) {
   if (t.status === '끝남') return '완료';
-  if (t.status === '결정 대기' || openTodos(t)) return '내 확인';
+  if (t.status === '결정 대기' || count) return '내 확인';
   if (t.status === '진행 중') return '진행 중';
   if (t.status === '할 수 있음') return '대기';
   return t.status === '외부 대기' ? '외부 대기' : '상태 미확인';
@@ -4629,9 +4973,18 @@ function boardTasks(p, s) {
 function boardBadge(t, ld) {
   return t.progress?.cur === '리뷰' || ld?.live?.some(x => x.task === t.id) ? '검토 중' : '작업 중';
 }
-function drawGraph(s) {
+let graphLimit=6;
+function drawGraph(s, reenter=false) {
   // 줄은 PM, 칸은 상태다. PM이 늘면 아래로만 길어진다.
   const box = document.getElementById('graph');
+  const previous=box.firstElementChild;
+  const today = Date.now(), days = todoShowDays();
+  const viewKey=()=>JSON.stringify([new Date(today).toDateString(),days,unreadCards().length,box.clientWidth,workerKey(),expandedCard,focusTask && focused(focusTask.key) ? focusTask.key : null,
+    idleOpen,[...extOpen],[...doneOpen],[...chkOpen],graphLimit,document.documentElement.dataset.theme]);
+  if(reenter && previous?.graphState===s && previous.graphView===viewKey()) return;
+  if (reenter) drawGraphSum(s);
+  const todos = new Map();
+  const column = t => boardColumn(t, todos.get(t).length);
   const COLS = BOARD_COLS;
   const pmW = 204, pad = 10, pmH = 44, nh = 60, gap = 70, headH = 52, laneGap = 10;
   const nowMs = s.generatedAt ? new Date(s.generatedAt).getTime() : Date.now();
@@ -4686,7 +5039,7 @@ function drawGraph(s) {
   drawnWorkerKey = workerKey();
   // 넷째 줄: 하지 않은 사용자 할 일이 있으면 "내 할 일 N건" 링크, 없는 외부 대기 과업은 기다리는 대상. 이 줄이 있는 노드만 16px 높다.
   // PM이 보류한 할 일(`사용자 할 일(보류)`, AP-19), 기다리는 중인 일과 기한이 멀어 숨긴 일(AP-76)은 세지 않는다.
-  const hasLine4 = t => openTodos(t) > 0;
+  const hasLine4 = t => todos.get(t).length > 0;
   const cardLines = new Map(), keys = new Map(), decisions = new Map();
   function detailsOf(t) {
     if (cardLines.has(t)) return cardLines.get(t);
@@ -4731,7 +5084,7 @@ function drawGraph(s) {
   const chkFits = t => chipsW(leadChips(t)) <= tw - 20;
   const chkOpenOf = t => !chkFits(t) && chkOpen.has(tKey.get(t));
   const chkH = t => !hasChk(t) ? 0 : 16 + (chkOpenOf(t) ? leadChips(t).length * 18 : 0);
-  const hOf = t => nh + (boardColumn(t) === '진행 중' ? 22 : 0) + detailsOf(t).shift + (detailsOf(t).details.length+detailsOf(t).actions.length) * lineH + (hasLine4(t) ? 16 : 0) + chkH(t) + (hasQ(t) ? 16 : 0);
+  const hOf = t => nh + (column(t) === '진행 중' ? 22 : 0) + detailsOf(t).shift + (detailsOf(t).details.length+detailsOf(t).actions.length) * lineH + (hasLine4(t) ? 16 : 0) + chkH(t) + (hasQ(t) ? 16 : 0);
   const leads = s.leads || {};
   // 글자 폭 어림(11px 글꼴): 한글 11px, 그 밖의 글자 6.5px. px 안에 들어가게 자른다.
   const fitPx = (text, px) => { let w = 0, i = 0; for (; i < text.length; i++) { w += /[ㄱ-힣]/.test(text[i]) ? 11 : 6.5; if (w > px) break; } return i >= text.length ? text : text.slice(0, Math.max(1, i - 1)) + '…'; };
@@ -4741,7 +5094,8 @@ function drawGraph(s) {
   const allLanes = s.projects.map(p => {
     const cells = COLS.map(() => []);
     for (const t of boardTasks(p, s)) {
-      const index = COLS.indexOf(boardColumn(t));
+      todos.set(t, shownTodos(t, today, days));
+      const index = COLS.indexOf(column(t));
       if (index >= 0) cells[index].push(t); // 상태 미확인은 요약에 별도 집계한다.
     }
     if (doneCut) cells[4].sort((a, b) => (b.doneDay || '9').localeCompare(a.doneDay || '9'));
@@ -4765,7 +5119,14 @@ function drawGraph(s) {
   const idle = idleProjects(s);
   const active = allLanes.filter(L => !idle.has(L.p.name));
   const idleLanes = allLanes.filter(L => idle.has(L.p.name));
-  const lanes = idleOpen ? [...active, ...idleLanes] : active;
+  const available = idleOpen ? [...active, ...idleLanes] : active;
+  const target=available.findIndex(L=>L.cells.some(c=>c.some(t=>focused(taskKey(L.p,t)))));
+  const limit=available.reduce((n,L)=>n+L.cells.flat().length,0)>80 ? Math.max(graphLimit,target+1) : available.length;
+  const lanes=available.slice(0,limit);
+  const more=document.getElementById('graph-more');
+  more.hidden=lanes.length===available.length;
+  more.textContent='프로젝트 '+available.length+'개 중 '+lanes.length+'개 표시 · 전체 보기';
+
   const toggle = document.getElementById('idle-toggle');
   const summary = graphFold.querySelector('summary');
   if (!idleLanes.length && document.activeElement === toggle) summary.focus({ preventScroll: true });
@@ -4791,10 +5152,10 @@ function drawGraph(s) {
   const orchH = 46, top = pad;
   let y = top + orchH + 14 + headH;
   let foldY = null;
-  active.forEach(L => { L.y = y; y += L.h + laneGap; });
+  active.filter(L=>lanes.includes(L)).forEach(L => { L.y = y; y += L.h + laneGap; });
   if (idleLanes.length) {
     foldY = y; y += pmH + laneGap;
-    if (idleOpen) idleLanes.forEach(L => { L.y = y; y += L.h + laneGap; });
+    if (idleOpen) idleLanes.filter(L=>lanes.includes(L)).forEach(L => { L.y = y; y += L.h + laneGap; });
   }
   const H = y + 2;
   const svg = sv('svg', { width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: 'group', 'aria-label': 'PM별, 상태별 작업 현황' });
@@ -4806,6 +5167,7 @@ function drawGraph(s) {
   nodes.append(roleBadge(s.roleDefaults, 'orchestrator', pad + pmW - 28, top + 12).icon);
   // 완료 열은 보관 전체가 아닌 현재 조회 범위를 센다.
   const headY = top + orchH + 14;
+  const counters=[];
   COLS.forEach((st, i) => {
     const n = allLanes.reduce((a, L) => a + (i === 3 ? L.extAll : L.cells[i]).length, 0);
     const help = i===0 ? {'data-tip':'결정 대기나 남은 내 할 일이 있는 작업을 한 번씩 표시합니다.'} : {};
@@ -4814,8 +5176,9 @@ function drawGraph(s) {
     const visible = lanes.reduce((sum, L) => sum + (i === 4 && !L.isOpen ? 0 : L.cells[i].length), 0);
     const scope = i === 4 && doneCut ? '조회' : '전체';
     nodes.append(sv('text', { x: x0 + i * colW + 2, y: headY + 35, class: 'sub' }, `${scope} ${n}건 · 표시 ${visible}건`));
+    counters.push({label:nodes.lastElementChild,scope,n});
   });
-  lanes.forEach(L => {
+  function drawLane(L) {
     const p = L.p, st = p.hasPm && (l.orchestrator === 'unknown' || !l.pms[p.name]) ? 'unknown' : l.pms[p.name];
     bands.append(sv('rect', { x: pad + 16, y: L.y, width: W - pad * 2 - 16, height: L.h, rx: 12, class: 'lane' }));
     COLS.slice(1).forEach((_, i) => bands.append(sv('line', { x1: x0 + (i + 1) * colW - 6, x2: x0 + (i + 1) * colW - 6, y1: L.y + 6, y2: L.y + L.h - 6, class: 'lanesep' })));
@@ -4932,10 +5295,10 @@ function drawGraph(s) {
         if (focused(key)) g.querySelector('rect').classList.add('focus');
         const pg = t.progress;
         let tip = '';
-        const open = openTodos(t);
+        const open = todos.get(t).length;
         if (open) {
           // 기한 지난 할 일을 먼저, 그다음 가장 오래된 할 일을 기준으로 색과 "N일째"를 붙인다 (AP-10).
-          const ag = shownTodos(t, nowMs).map(x => todoAge(x, nowMs)).sort((a, b) => (b.overdue - a.overdue) || b.day - a.day)[0];
+          const ag = todos.get(t).map(x => todoAge(x, today)).sort((a, b) => (b.overdue - a.overdue) || b.day - a.day)[0];
           // 노드 폭이 좁아 짧게 적는다. 잘려도 기간이 남도록 기간을 앞에 둔다. 기한이 지났으면 날짜 대신 "기한 지남"을 적는다. 읽기 프로그램에는 전부 알린다.
           const label = `${ag.overdue ? '기한 지남' : ag.day + '일째'}·할 일 ${open}건`;
           const a = sv('text', { x: tx + 12, y: ty + 66, class: 'sub tlink' + (ag.level ? ' age-' + ag.level : ''), 'font-size': 11, tabindex: 0, role: 'link', 'aria-label': `${t.id} 내 할 일 ${open}건, ${ag.day}일째${ag.overdue ? ', 기한 지남' : ''} 보기` }, fitPx(label, tw - 20));
@@ -5092,7 +5455,35 @@ function drawGraph(s) {
         nodes.append(f);
       }
     });
-  });
+  }
+  lanes.forEach(drawLane);
+  more.onclick=more.hidden ? null : ()=>{
+    // Only append to an unchanged, unscaled prefix with no idle divider.
+    const append = lastState===s && box.firstElementChild===svg && svg.graphView===viewKey()
+      && days===todoShowDays() && !idleLanes.length && graphTextScale===1 && document.fonts?.status!=='loading'
+      && Math.floor(Date.now()/60000)===Math.floor(today/60000);
+    more.onclick=null;
+    graphLimit=Infinity;
+    if (!append) drawGraph(lastState);
+    else {
+      for (const lane of available.slice(lanes.length)) {
+        lane.y=y;
+        y+=lane.h+laneGap;
+        drawLane(lane);
+      }
+      counters.forEach(({label,scope,n},i)=>{
+        const visible=available.reduce((sum,L)=>sum+(i===4&&!L.isOpen?0:L.cells[i].length),0);
+        label.textContent=scope+' '+n+'건 · 표시 '+visible+'건';
+      });
+      svg.setAttribute('height',y+2);
+      svg.setAttribute('viewBox',`0 0 ${W} ${y+2}`);
+      more.hidden=true;
+      followGraphText(svg,W,y+2,baseline);
+      syncSheen(svg);
+      svg.graphView=viewKey();
+    }
+    box.focus({preventScroll:true});
+  };
   if (foldY != null) {
     const f = node(pad + 16, foldY, W - pad * 2 - 16, pmH, 'done', `할 일 없는 프로젝트 ${idleLanes.length}개`,
       idleOpen ? '접기 · ' + idleReason : '펼치기');
@@ -5118,6 +5509,8 @@ function drawGraph(s) {
     revealDoneControl(svg);
   }
   syncSheen(svg);
+  svg.graphState=s;
+  svg.graphView=viewKey();
   // 프로세스는 있는데 장부 워커 줄에 ctx가 없는 워커. 작업 번호를 못 찾은 워커도 여기에는 나온다 (AP-24).
   const missing = workerRes().filter(x => x.ledger === 'missing');
   if (missing.length) box.append(el('p', { class: 'small ledger-note' }, el('span', { class: 'ledger-dot', 'aria-hidden': 'true' }),
@@ -5773,7 +6166,7 @@ async function loadReport(date) {
         el('thead', null, el('tr', null, el('th', null, '시각'), el('th', null, '결정'), el('th', null, '프로젝트'), el('th', null, '과업'))),
         el('tbody', null, ...ans.map(x => el('tr', null, el('td', { class: 'time' }, x.time || '-'),
           el('td', null, el('div', { class: 'rt' }, `${x.id} · `, inline(x.question || '(질문이 비어 있습니다)')),
-            clamp(inline('답: ' + (x.answer || '(답이 비어 있습니다)')))),
+            clamp(inline('답: ' + (x.answer || '(답이 비어 있습니다)'))),historyDetail(x.id)),
           el('td', { class: 'proj' }, x.project),
           el('td', { class: 'proj', title: x.taskTitle }, x.task)))))))));
     }
@@ -6211,13 +6604,64 @@ function drawRoles() {
     foldBox('roles', '자세히 보기: 하지 않는 일과 기억 파일', el('div', { class: 'card' }, more)));
 }
 
+function historyDetail(id){
+  const button=el('button',{class:'btn',type:'button'},'결정 전문');
+  button.onclick=async()=>{
+    const version=lastState?.version;
+    button.disabled=true;
+    try {
+      const response=await fetch('/api/state?decision='+encodeURIComponent(id));
+      const data=await response.json();
+      if(!response.ok || !version || data.version!==version || data.decision?.id!==id ||
+         version!==lastState?.version || !button.isConnected || managed?.locked) throw Error();
+      const detail=el('details',null,el('summary',null,'결정 전문'));
+      for(const [name,body] of Object.entries(data.decision.sections))
+        detail.append(el('strong',null,name),md(body));
+      detail.open=true;
+      button.replaceWith(detail);
+    } catch {button.disabled=false;button.textContent='다시 확인';}
+  };
+  return button;
+}
+let composing=false, deferred=false;
+document.addEventListener('compositionstart',()=>{composing=true;});
+document.addEventListener('compositionend',()=>{composing=false;if(deferred) load();});
+document.addEventListener('focusout',()=>{if(deferred && !composing)setTimeout(()=>load(),0);});
 async function load(force) {
   const seq=++stateRead;
   try {
-    const response=await fetch('/api/state');
+    const previous=lastState;
+    const response=await fetch('/api/state?view='+(localPrefix?'home':'cards')+(previous?.layout?'&known='+previous.layout:''),{signal:AbortSignal.timeout(8000)});
     if (!response.ok) throw Error();
     const s=await response.json();
     if (seq!==stateRead) return;
+    if(s.unchanged){
+      if(!previous?.layout || previous.layout!==s.layout || previous!==lastState) throw Error();
+      for(const key of ['projects','doneLog','cardFacts','reviewDetails','closedIds']) s[key]=previous[key];
+      if(!s.decisions) s.decisions=previous.decisions;
+      s.dependencies.nodes=previous.dependencies.nodes;
+    }
+    if(s.tables){
+      const expand=({base,rows,columns})=>rows.map(row=>({...structuredClone(base),
+        ...(columns?Object.fromEntries(row.map((value,i)=>[columns[i],value])):row)}));
+      for(const p of s.projects) p.tasks=expand(p.tasks);
+      for(const key of ['doneLog','cardFacts']) s[key]=expand(s[key]);
+      s.reviewDetails.tasks=expand(s.reviewDetails.tasks);
+      s.dependencies.nodes=expand(s.dependencies.nodes);
+      delete s.tables;
+    }
+    prepareDevelopment(s);
+    const devChanged = JSON.stringify(lastState?.integrations?.features)!==JSON.stringify(s.integrations?.features) ||
+      tabOn('myprs',lastState)!==tabOn('myprs',s);
+    load.confirmed=seq;
+    deferred=composing || (!force && !!document.activeElement?.matches('textarea,[contenteditable=true],#inbox input'));
+    if(s.verifiedSessions && !activityFresh(s)) Object.assign(s,{verifiedSessions:false,sessions:[],restart:null});
+    if(deferred && !devChanged){
+      if(lastState?.verifiedSessions && (!s.verifiedSessions || s.historyRevision!==lastState.historyRevision)) expireActivity();
+      return;
+    }
+    if(!devChanged && !force && s.version && s.version===lastState?.version && s.layout===lastState.layout && s.historyRevision===lastState.historyRevision &&
+       s.verifiedSessions===lastState.verifiedSessions && s.checkedAt===lastState.checkedAt) return;
     showProfile(s.profileKind,s.workspace);
     if (localPrefix && !managed) {
       const label = document.getElementById('local-root') || document.createElement('div');
@@ -6239,9 +6683,14 @@ async function load(force) {
     load.previous=changed;
     cardViews=views;
     // 인박스 상태(collect)도 넣는다. 수집이 끝나 출처 상태가 바뀌면 장부·결정이 그대로여도 아이콘을 다시 그린다 (AP-36).
-    const key = JSON.stringify([new Date(s.generatedAt).toDateString(), todoShowDays(), s.projects, s.decisions, s.collect, s.drafts, s.doneLog, s.completed, s.roleDefaults, s.tabs, prTabOn(s)]);
+    const key = JSON.stringify([new Date(s.generatedAt).toDateString(), todoShowDays(), s.projects, s.decisions, s.closedIds, s.collect, s.drafts, s.doneLog, s.completed, s.roleDefaults, s.tabs, prTabOn(s)]);
     const typing = document.activeElement && ['TEXTAREA', 'INPUT'].includes(document.activeElement.tagName);
     if (!lastState || JSON.stringify(lastState.roleDefaults) !== JSON.stringify(s.roleDefaults)) drawRoleDefaults(s.roleDefaults);
+    if(!s.historyRevision || lastState?.historyRevision!==s.historyRevision){
+      searchSeq++;
+      document.getElementById('history-results').replaceChildren();
+      doneLogKey='';
+    }
     lastState = s;
     if (redraw) {
       doneLogKey='';
@@ -6253,7 +6702,13 @@ async function load(force) {
       if (currentTab==='report') drawDoneLog(s);
       if (currentTab==='decisions') drawGraph(s);
     }
-    if (force || (key !== lastKey && !typing)) { lastKey = key; render(s); if (currentTab === 'decisions') drawGraph(s); }
+    if (devChanged && typing && !force) {
+      drawMyPrs(s); drawDeploys(s); drawReviews(s); drawMainLinks(s);
+      drawStats(s.decisions.filter(decOpen).length);
+      tipHide();
+      if (currentTab==='decisions') drawGraph(s);
+    }
+    if (force || (!typing && (devChanged || key !== lastKey))) { lastKey = key; render(s); if (currentTab === 'decisions') drawGraph(s); }
     if (currentTab==='home') drawHome(s);
     renderOps(s.lifecycle,s);
     drawCollection(s);
@@ -6271,14 +6726,29 @@ async function load(force) {
     // AP-137: 첫 조회가 15초를 넘기면 다음 조회가 대신 끝난다. 어느 조회든 처음 그린 때 셸에 알린다.
     if (managed && !managed.ready) { managed.ready=true; managed.emit({type:'ready'}); }
   } catch (e) {
-    if (seq!==stateRead) return;
+    if (seq!==stateRead) {
+      // A pending replacement is not confirmation. Never erase a newer success.
+      if((load.confirmed||0)<seq && lastState?.verifiedSessions) expireActivity();
+      return;
+    }
+    expireActivity();
+    if(composing || document.activeElement?.matches('textarea,[contenteditable=true],#inbox input')){
+      deferred=true;
+      return;
+    }
+    searchSeq++;
+    document.getElementById('history-results').replaceChildren();
     tipHide();
     document.getElementById('draft-target').close('cancel');
     showProfile(null);
     renderOps(null,null); drawCollection({}); drawAlertLine({});
     drawRestartLine(null);
     homeError();
+    clearDevelopment();
+    document.getElementById('myprs-tab').hidden=true;
+    document.getElementById('main-links').replaceChildren();
     cardViews.clear(); lastState=null; lastKey=doneLogKey=expandedCard=''; load.previous=null;
+    document.getElementById('graph-more').hidden=true;
     boardFilter.hidden=logFilter.hidden=true;
     document.getElementById('idle-toggle').hidden=true;
     for (const id of ['stats','graph','donelog','donelog-count','graph-sum']) document.getElementById(id).replaceChildren();
@@ -6288,7 +6758,27 @@ async function load(force) {
 // 하루 리포트는 미리 읽어 둔다. 탭을 처음 열 때 빈 화면이 잠깐 보이지 않는다.
 // 처음 실행(설정 파일도 장부도 없는 새 사본, AP-37)이면 연동 설정부터 보인다.
 load(true).then(() => { if (lastState && lastState.integrations && lastState.integrations.firstRun) { show(''); openIntegrations(); } else show(managed?managed.initial:location.hash.slice(1)); if (currentTab !== 'report') loadReport(); });
-setInterval(load, 15000);
+let checking=false, delay=500;
+async function checkState(){
+  checkExpiry();
+  if(checking || managed?.locked || composing) return;
+  checking=true;
+  const seq=stateRead;
+  try {
+    const response=await fetch('/api/state?view=version',{signal:AbortSignal.timeout(3000)});
+    if(!response.ok) throw Error();
+    const notice=await response.json();
+    if(seq===stateRead && (!notice.version || notice.version!==lastState?.version || deferred && !document.activeElement?.matches('textarea,[contenteditable=true],#inbox input'))) await load();
+    delay=lastState?.verifiedSessions || performance.now()>2000 ? 350 : 100;
+  } catch {
+    if(seq===stateRead) await load();
+    delay=Math.min(delay*2,8000);
+  } finally { checking=false; }
+}
+async function pollState(){await checkState();setTimeout(pollState,delay);}
+setTimeout(pollState,200);
+window.addEventListener('online',checkState);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden) checkState();});
 // ---------- 관제실 역할 지침 (AP-40, D160) ----------
 // 역할마다 규칙 파일과 팀장 기준 문서를 보인다. 문서마다 마지막 수정 시각과 git 변경 이력(하루 자동 커밋, AP-25)을 붙인다.
 // 고치는 방법은 두 가지다. 수정 요청(기본): 문서 부분과 의견을 남기면 팀장이 수정안을 결정으로 올린다.
@@ -6408,9 +6898,7 @@ function guideNotesCard(d, redraw) {
       if (text.length > REQ_MAX) { st.err = '보내지 않았습니다. 인용과 의견을 합쳐 4,000자 안으로 줄여 주세요.'; st.msg = ''; redraw(); return; }
       st.busy = true; st.err = ''; st.msg = ''; redraw();
       try {
-        const r = await fetch('/api/request', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Decision-Page': '1' }, body: JSON.stringify({ text }) });
-        const out = await r.json();
-        if (!r.ok) throw new Error(out.error || r.status);
+        const out=await postRequest(text,st);
         st.asking = false; st.quote = ''; st.opinion = '';
         const n = out.notify || {};
         st.msg = n.sent ? `수정 요청을 지시 ${out.id}로 CoS에 보냈습니다. 처리 결과는 "최근 지시" 줄에 나옵니다.`
@@ -7134,6 +7622,7 @@ document.addEventListener('focusin', ({target:e})=>{
   if (e.matches('textarea,input,select') && !initialValues.has(e)) initialValues.set(e,fieldValue(e));
 });
 function trackEdit({target:e}) {
+  if (e.matches('#wait-group,#wait-order,#result-search')) return;
   if (window.workspaceFrame && e.matches('#rdate,#mdate,#todo-q,#donelog-q')) return;
   if (!e.matches('textarea,input,select')) return;
   if (fieldValue(e)===(initialValues.has(e)?initialValues.get(e):e.defaultValue)) editedFields.delete(e);
@@ -7235,45 +7724,121 @@ function drawUpdateSettings() {
   box.replaceChildren(el('div', null, '새 버전 확인(6시간마다): ', mk('on', '켜기'), mk('off', '끄기'), ' ', now),
     el('div', null, `마지막 확인: ${when}`), ...(line ? [el('div', { class: updLast.error ? 'restartline no' : '' }, line)] : []));
 }
+// 원격 본문은 고정된 요소의 글자로만 추가한다. 링크와 HTML은 해석하지 않는다.
+function updateLine(tag, line) {
+  const node = el(tag);
+  line.split(/(\*\*[^*]+\*\*)/).forEach((part, i) => {
+    node.append(i % 2 ? el('strong', null, part.slice(2, -2)) : part);
+  });
+  return node;
+}
+function updateNotes(entries) {
+  const changes = [], warnings = [];
+  const details = el('details', null, el('summary', null, '기술 상세와 변경 기록'));
+  for (const entry of entries) {
+    const log = el('div', { class: 'upd-log' });
+    let section = '', list;
+    for (const line of entry.body.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      if (/^[-*] /.test(line)) {
+        if (!list) { list = el('ul'); log.append(list); }
+        const text = line.slice(2).trim();
+        list.append(updateLine('li', text));
+        if (section === '사용자 변화' && text) changes.push(text);
+        if (section === '필수 확인' && text) warnings.push('v' + entry.version + ' · ' + text);
+      } else {
+        list = null;
+        section = line.startsWith('### ') ? line.slice(4).trim() : '';
+        log.append(updateLine(section ? 'h4' : 'p', section || line));
+      }
+    }
+    if (entry.version === '0.9.7' && entry.body.includes('접근 확인이 늦어도 페이지 서버가 멈추지 않는다'))
+      changes.push('저장소나 접근 권한 확인이 늦어져도 화면을 계속 사용할 수 있습니다.');
+    if (entry.version === '0.9.6')
+      warnings.push('v0.9.5 이하는 이 버튼으로 이전할 수 없습니다. 앱을 끄고 새 폴더에 설치한 뒤 데이터와 설정을 옮기세요. 새 폴더에서 확인할 때까지 기존 폴더를 보관하세요.');
+    if (entry.cut) warnings.push('v' + entry.version + ' 기록이 잘렸습니다. 업데이트 전에 전체 안내를 확인하세요.');
+    details.append(el('h3', null, 'v' + entry.version + (entry.date ? ' · ' + entry.date : '')), log);
+  }
+  return { changes, warnings, details };
+}
+function updateReasons(blocks) {
+  const messages = new Set();
+  for (const reason of blocks) {
+    if (reason.startsWith('바뀐 파일이 있어') || /^새 버전이 .*덮어씁니다/.test(reason) || reason.startsWith('이 사본에 원격에 없는'))
+      messages.add('이 PC의 설치 파일에 별도 변경이 있습니다. 변경을 보존할 방법을 설치 담당자와 확인하세요. 기다려도 이 문제는 해결되지 않습니다.');
+    else if (/모름|확인하지 못|읽지 못/.test(reason))
+      messages.add('상태를 확인하지 못했습니다. 다시 확인해도 같으면 설치 담당자에게 문의하세요.');
+    else if (reason.endsWith('작업이 끝나면 다시 누르세요.') || reason.startsWith('서버가 재시작을 준비'))
+      messages.add('작업이나 저장이 진행 중입니다. 입력한 내용을 저장하고 작업이 끝난 뒤 다시 확인하세요.');
+    else if (reason.startsWith('이 버전은 이 PC에서'))
+      messages.add('이 PC에서 시작하지 못한 버전입니다. 수정된 버전을 기다려 주세요.');
+    else messages.add('설치 상태를 점검해야 합니다. 설치 담당자에게 문의하세요.');
+  }
+  return el('ul', null, ...Array.from(messages, text => el('li', null, text)));
+}
 async function openUpdate() {
   const panel = document.getElementById('update-panel');
   const close = el('button', { type: 'button', class: 'btn' }, '닫기');
   close.addEventListener('click', () => panel.close());
+  const retry = el('button', { type: 'button', class: 'btn', onclick: openUpdate }, '다시 확인');
   const status = el('div', { role: 'status' }, '업데이트할 수 있는지 확인하는 중입니다…');
   panel.replaceChildren(close, el('h2', { id: 'update-heading' }, '새 버전'), status);
   if (!panel.open) panel.showModal();
+  else close.focus();
   let v = null;
   try { const r = await fetch('/api/update?blocks=1', { cache: 'no-store' }); if (r.ok) v = await r.json(); } catch (e) { /* 아래에서 알린다. */ }
-  if (!v || !v.count) { status.textContent = v ? '새 버전이 없습니다.' : '상태를 읽지 못했습니다.'; return; }
-  const kids = [el('p', null, `지금 v${v.local} → 최신 v${v.latest} (${v.count}개 버전). 원격 커밋 ${v.commit.slice(0, 7)}`)];
-  for (const e of v.entries) kids.push(el('h3', null, `v${e.version}${e.date ? ' · ' + e.date : ''}`), el('div', { class: 'upd-log' }, e.body + (e.cut ? '\n…(길어서 잘림)' : '')));
+  if (!panel.open || !status.isConnected) return;
+  if (v && !v.error && !v.checking && !v.applying && v.count === 0) { status.textContent = '새 버전이 없습니다.'; return; }
+  if (!v || v.enabled === false || v.error || v.checking || v.applying || !Array.isArray(v.entries) || !v.entries.length ||
+      v.entries.length !== v.count || !v.entries.every(e => e && typeof e.body === 'string' && /^\d+\.\d+\.\d+$/.test(e.version)) ||
+      v.entries[0].version !== v.latest || typeof v.commit !== 'string' || !/^[0-9a-f]{40}$/.test(v.commit)) {
+    status.replaceChildren('새 버전 정보를 확인하지 못했습니다. ', retry);
+    return;
+  }
+  const { changes, warnings, details } = updateNotes(v.entries);
+  if (v.count === 30) warnings.push('최대 30개 버전까지 표시합니다. 더 오래된 버전의 이전 안내도 확인하세요.');
+  details.append(el('p', null, '대상 커밋 ' + v.commit));
   const files = v.files;
-  if (files) {
-    if (files.harness.length) kids.push(el('h3', null, `AI 지시 파일(harness/, INSTALL.md, CLAUDE.md 등) ${files.harness.length}개`),
-      el('p', { class: 'small' }, '워커, 팀장, 설치를 맡은 AI가 따르는 지시가 바뀝니다. 내용을 확인하세요.'), el('ul', null, ...files.harness.map(f => el('li', null, f))));
-    kids.push(el('h3', null, `그 밖의 파일 ${files.other.length}개`), el('ul', null, ...files.other.map(f => el('li', null, f))));
-    if (files.total > files.harness.length + files.other.length) kids.push(el('p', { class: 'small' }, `파일이 많아 ${files.total}개 가운데 일부만 보입니다.`));
-  } else kids.push(el('p', { class: 'small' }, '바뀌는 파일 목록을 읽지 못했습니다.'));
-  const blocks = v.blocks || [];
-  if (blocks.length) kids.push(el('h3', null, '지금은 업데이트할 수 없습니다'), el('ul', null, ...blocks.map(b => el('li', { class: 'restartline no' }, b))));
-  const go = el('button', { class: 'go', type: 'button' }, `확인했고 업데이트합니다 (커밋 ${v.commit.slice(0, 7)})`);
+  if (files && Array.isArray(files.harness) && Array.isArray(files.other)) {
+    if (files.harness.length) warnings.unshift('AI가 따르는 지침이 바뀝니다. 기술 상세에서 변경 파일을 확인하세요.');
+    for (const [name, paths] of [['AI 지침', files.harness], ['그 밖의 파일', files.other]]) {
+      details.append(el('h3', null, name + ' ' + paths.length + '개'), el('ul', null, ...paths.map(f => el('li', null, f))));
+    }
+    if (files.total > files.harness.length + files.other.length) warnings.push('변경 파일 목록은 일부만 표시됩니다.');
+  } else warnings.push('변경 파일 목록을 읽지 못해 AI 지침 변경 여부를 확인할 수 없습니다.');
+  const kids = [el('p', null, '현재 v' + v.local + ' → 최신 v' + v.latest + ' · ' + v.count + '개 버전'),
+    el('h3', null, '달라지는 점')];
+  if (changes.length) kids.push(el('ul', null, ...changes.slice(0, 3).map(t => updateLine('li', t.slice(0, 180) + (t.length > 180 ? '…' : '')))));
+  else kids.push(el('p', null, '사용자용 요약이 없습니다. 기술 상세에서 변경 기록을 확인하세요.'));
+  if (warnings.length) kids.push(el('h3', null, '먼저 확인하세요'), el('ul', null, ...warnings.map(t => updateLine('li', t))));
+  const blocks = Array.isArray(v.blocks) && v.blocks.every(b => typeof b === 'string') ? v.blocks : ['상태 모름'];
+  const go = el('button', { class: 'go', type: 'button' }, '내용을 확인하고 업데이트');
   go.disabled = blocks.length > 0;
   const out = el('div', { role: 'status' });
+  function blocked(reasons) {
+    out.replaceChildren(el('h3', null, '지금은 업데이트할 수 없습니다'), updateReasons(reasons), retry);
+  }
+  if (blocks.length) blocked(blocks);
   go.addEventListener('click', async () => {
     go.disabled = true; out.textContent = '업데이트하는 중입니다…';
     try {
       const r = await postUpdate({ action: 'apply', commit: v.commit });
       const j = await r.json();
-      if (!r.ok) { out.replaceChildren(el('div', { class: 'restartline no' }, j.error || String(r.status)), ...(j.blocks || []).map(b => el('div', { class: 'restartline no' }, b))); return; }
-      let autoOn = true;
-      try { const vr = await fetch('/api/version', { cache: 'no-store' }); if (vr.ok) autoOn = ((await vr.json()).auto || {}).mode !== 'off'; } catch (e) { /* 기본 문구를 보인다. */ }
-      out.textContent = `업데이트했습니다(${j.from} → ${j.to}). ` + (autoOn ? '작업이 없을 때 서버가 스스로 재시작하고, 그 뒤 이 페이지가 새로 고쳐집니다.'
+      if (!r.ok) {
+        if (Array.isArray(j.blocks) && j.blocks.length) blocked(j.blocks);
+        else out.replaceChildren('업데이트 결과를 확인하지 못했습니다. 설치 상태를 다시 확인하세요. ', retry);
+        return;
+      }
+      if (j.ok !== true || j.to !== v.commit.slice(0, 7)) throw Error();
+      let autoOn = null;
+      try { const vr = await fetch('/api/version', { cache: 'no-store' }); if (vr.ok) autoOn = (await vr.json()).auto.mode !== 'off'; } catch (e) { /* 설정 미확인 */ }
+      out.textContent = 'v' + v.latest + ' 업데이트를 마쳤습니다. ' + (autoOn === null ? '재시작 설정을 확인하세요.'
+        : autoOn ? '작업이 끝나면 서버가 자동으로 재시작하고 페이지를 새로 고칩니다.'
         : '자동 재시작이 꺼져 있습니다. 작업과 입력을 마친 뒤 재시작 설정을 확인하세요.');
       loadUpdate(); loadVersion();
-    } catch (e) { out.textContent = '업데이트 요청이 실패했습니다. ' + e.message; go.disabled = false; }
+    } catch (e) { out.replaceChildren('업데이트 결과를 확인하지 못했습니다. 설치 상태를 다시 확인하세요. ', retry); }
   });
-  kids.push(go, out);
-  status.replaceChildren(...kids);
+  status.replaceChildren(...kids, out, go, details);
 }
 document.getElementById('update-btn').addEventListener('click', () => openUpdate());
 // 창을 닫으면 그 최신 버전을 본 것으로 적는다. 더 새 버전이 나오면 다시 띄운다.

@@ -1,21 +1,82 @@
 <!doctype html>
-<html lang="ko">
+<html lang="ko" data-theme="minimal">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>HelmDesk</title>
 <style>
-:root{color-scheme:light dark;font:15px/1.5 system-ui,sans-serif;--edge:light-dark(#d4dce6,#394658);--ink:light-dark(#075c60,#80dedb)}
-*{box-sizing:border-box}body{margin:0;display:flex;flex-direction:column;height:100dvh;background:light-dark(#f6f8fb,#101621)}
-header,.row{display:flex;gap:6px;align-items:center;padding:6px 10px;border-bottom:1px solid var(--edge)}
-button,input{font:inherit;border-radius:9px;color:inherit;border:1px solid var(--edge);background:Canvas;padding:7px 10px;overflow-wrap:anywhere}
-button{cursor:pointer}button:hover,button[aria-current]{border-color:var(--ink);color:var(--ink)}
-button:disabled{cursor:default;opacity:.55}#badge{font-weight:650;color:var(--ink);max-width:70%;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
-#badge:after{content:' ⌄'}small,#status,#notice{font-size:13px}iframe{width:100%;flex:1;border:0;min-height:0}
-dialog{background:Canvas;border:1px solid var(--edge);border-radius:18px;width:min(480px,96vw);padding:18px;overflow-wrap:anywhere}
-dialog::backdrop{background:#0b182c70}h2{font-size:18px;margin:0 0 12px}.row{padding:10px 0}.row button:first-child{flex:1;text-align:left;min-width:0}
-label{display:block;margin:12px 0}input:not([type=checkbox]){display:block;width:100%}section>button,dialog>button{margin:10px 5px 0 0}
-.primary{background:#10696c;color:white}button.primary:hover{color:white}#error{color:light-dark(#a32913,#ffa588)}
-#offline{padding:12px}p{white-space:pre-line}#status,#notice{overflow-wrap:anywhere}
+/* index.html의 테마 변수와 같은 값을 사용한다. */
+  :root[data-brightness=light] { color-scheme:light }
+  :root[data-brightness=dark] { color-scheme:dark }
+
+
+  /* MC-82. 기본 화면과 관제실에서 같은 글꼴, 여백, 표면을 쓴다. */
+  :root[data-theme] {
+    --bad:light-dark(#a2241e,#ffa39b); --bad-bg:light-dark(#fdecea,#37191c);
+    --ink:light-dark(#181818,#fafafa); --sub:light-dark(#606060,#b0b0b0);
+    --card:light-dark(#fff,#171717); --bg:light-dark(#fafafa,#101010);
+    --line:light-dark(#dfdfdf,#333); --soft:light-dark(#f2f2f2,#242424);
+    --accent:var(--ink); --accent-ink:var(--card); --tint:var(--soft);
+    --r-card:6px; --r-ctl:6px; --raise:none;
+    --desk-pad:20px; --body-size:13px; --leading:1.5; --heading:16px; --title:18px;
+    --panel-pad:14px 16px; --panel-margin:9px 0 18px; --panel-border:1px solid var(--line);
+    --cell:9px 8px; --table-size:13px; --action-pad:5px 11px;
+  }
+  :root[data-theme=studio] {
+    --bg:light-dark(#ececf0,#16161a); --card:light-dark(#fafafc,#24242a);
+    --ink:light-dark(#24232b,#faf9fc); --sub:light-dark(#5e5e69,#c2c1ca);
+    --line:light-dark(#d5d4dd,#424249); --soft:light-dark(#eaeaf0,#313137);
+    --accent:light-dark(#bd3321,#ff876c); --accent-ink:light-dark(white,#29130e);
+    --tint:light-dark(#ffe8df,#462c2a); --r-card:12px; --r-ctl:10px;
+    --raise:inset 0 1px #ffffff40,0 5px 15px #1716240d;
+    --desk-pad:26px 24px 20px; --body-size:14px; --heading:19px; --title:21px;
+    --panel-pad:22px 24px; --panel-margin:12px 0 24px; --cell:13px 8px; --table-size:14px; --action-pad:9px 17px;
+  }
+  :root[data-theme=studio][data-brightness=dark] { --raise:inset 0 1px #ffffff12,0 6px 18px #0002 }
+  :root[data-theme=air] {
+    --bg:light-dark(#f3f5f8,#141414); --card:light-dark(#fff,#212121);
+    --ink:light-dark(#192330,#fafafa); --sub:light-dark(#546274,#b0b0b0);
+    --line:light-dark(#e8ecf1,#303030); --soft:light-dark(#f2f5f9,#303030);
+    --accent:light-dark(#155dc6,#94c1ff); --accent-ink:light-dark(white,#101e32);
+    --tint:light-dark(#eaf3ff,#203754); --r-card:16px; --r-ctl:14px;
+    --raise:0 6px 22px #1c293510,0 2px 5px #18243905;
+    --desk-pad:30px; --body-size:16px; --leading:1.65; --heading:21px; --title:25px;
+    --panel-pad:26px; --panel-margin:16px 0 32px; --panel-border:0; --cell:13px 8px; --table-size:14px; --action-pad:13px 24px;
+  }
+  :root[data-theme=air][data-brightness=dark] { --raise:0 8px 24px #0003 }
+
+
+*{box-sizing:border-box}
+body{margin:0;display:flex;flex-direction:column;height:100dvh;background:var(--bg);color:var(--ink);
+  font:var(--body-size)/var(--leading) -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  letter-spacing:-.025em;overflow-wrap:anywhere}
+header,.row{display:flex;gap:8px;align-items:center}
+header{padding:6px 16px;border-bottom:1px solid var(--line);background:var(--card);color:var(--sub);font-size:13px}
+header :empty{display:none}
+button,input{font:inherit;letter-spacing:inherit;border-radius:var(--r-ctl);color:var(--ink);border:1px solid var(--line);background:var(--card);padding:var(--action-pad)}
+button{cursor:pointer;font-weight:600;overflow-wrap:anywhere}
+button:disabled{cursor:default;opacity:.55}
+button:enabled:hover,button[aria-current],button[aria-expanded=true]{background:var(--tint);color:var(--accent);border-color:var(--accent);opacity:1}
+button.primary:enabled{background:var(--accent);color:var(--accent-ink);border-color:transparent}
+button.primary:hover{filter:brightness(1.08)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#badge{max-width:65%;text-overflow:ellipsis;white-space:nowrap;overflow:hidden;padding:6px 12px;color:var(--accent);background:var(--tint);font-size:var(--body-size)}
+#badge:after{content:'  ▾'}
+iframe{width:100%;flex:1;border:0;min-height:0}
+dialog{background:var(--card);color:var(--ink);border:var(--panel-border);box-shadow:var(--raise);border-radius:var(--r-card);width:min(540px,94vw);padding:var(--panel-pad);max-height:92dvh}
+dialog::backdrop{background:#10131c70}
+h2{font-size:var(--heading);letter-spacing:-.045em;margin:0 0 12px}
+.row{padding:8px 0;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.row button:first-child{flex:1;min-width:0;text-align:left}
+.row button[aria-current]:before{content:'✓ ';font-weight:800}
+.row button:not(:first-child){padding:6px 12px}
+.row .more-actions{width:100%;text-align:right}
+.danger:enabled,#error{color:var(--bad)}
+label{display:block;margin:12px 0}
+input:not([type=checkbox]){display:block;width:100%;margin-top:6px;background:var(--bg);border-color:var(--sub)}
+input[type=checkbox]{accent-color:var(--accent);margin-right:6px}
+section>button,dialog>button{margin:12px 6px 0 0}
+.preview{margin-top:16px;border-top:1px solid var(--line)}
+#offline{padding:12px}p{white-space:pre-line}#error:empty{display:none}
 </style>
 <header><button id="badge" aria-haspopup="dialog">작업 공간</button><span id="status" role="status">연결 중…</span><span id="notice" role="status"></span><small id="wait" role="status"></small></header>
 <div id="offline" hidden>연결이 끊겼습니다. 작성 중인 내용은 이 탭에 남아 있습니다.
@@ -204,7 +265,22 @@ function render() {
     const select=button(row.name,()=>preview('select',row.id));
     select.disabled=!row.available || row.id===model.selected;
     if(row.id===model.selected) select.setAttribute('aria-current','true');
-    line.append(select,button('수정',()=>edit(row)),button('등록 해제',()=>preview('remove',row.id)));
+    const more=node('button','⋯'),actions=node('div','');
+    more.setAttribute('aria-label',row.name+' 더보기');
+    actions.className='more-actions';
+    const remove=button('등록 해제',()=>preview('remove',row.id));
+    remove.className='danger';
+    actions.append(remove);
+    const expand=open=>{
+      actions.hidden=!open;
+      more.setAttribute('aria-expanded',String(open));
+    };
+    expand(false);
+    more.onclick=()=>expand(actions.hidden);
+    line.onkeydown=e=>{
+      if(e.key==='Escape'&&!actions.hidden) { e.preventDefault(); expand(false); more.focus(); }
+    };
+    line.append(select,button('수정',()=>edit(row)),more,actions);
     panel.append(line);
   }
   if(model.rows.some(r=>!r.available)) panel.append(node('p','이름이나 경로가 겹칩니다. 수정 또는 등록 해제 후 선택하세요.'));
@@ -230,6 +306,7 @@ async function edit(row,restore=false) {
   const name=node('input',''),root=node('input','');
   const field=(title,input,value)=>{const label=node('label',title);input.value=value||'';label.append(input);return label;};
   panel.replaceChildren(field('이름 (비우면 폴더 이름)',name,detail?.name));
+  // 폴더 선택 버튼은 이 필드 옆에 별도로 추가하고 선택 결과만 root.value에 넣는다.
   if(!restore) panel.append(field('폴더 절대 경로',root,detail?.root));
   panel.append(button('내용 확인',()=>preview(restore?'restore':row?'edit':'add',row?.id??null,name.value,root.value),true));
   queueMicrotask(()=>requestAnimationFrame(()=>name.focus()));
@@ -280,19 +357,40 @@ async function preview(op,id,name='',root='') {
     update(next);closeMenu();render();
   },true);
   panel.querySelectorAll('input,button').forEach(x=>x.disabled=true);
-  box.append(submit,button('이전으로',back)); panel.append(box);
-  requestAnimationFrame(()=>(restricted?trust:submit).focus());
+  const previous=button('이전으로',back);
+  if(op==='remove') submit.className='danger';
+  box.append(submit,previous); panel.append(box);
+  requestAnimationFrame(()=>(restricted?trust:op==='remove'?previous:submit).focus());
 }
 const validKey=k=>typeof k==='string' && /^(helmdesk\.(theme|brightness)|aiteam\.(prFolded|prGroupOpen|todoFolded|todoGroupOpen|graphFolded|todoShowDays|reportTlGroupOpen|reportTlGroupMore)|mc-collection:(personal|company)|mc\.result\..{1,240})$/.test(k);
+// 본문과 같은 구버전 별칭을 읽되 저장값은 변경하지 않는다.
+const systemDark=matchMedia('(prefers-color-scheme: dark)');
+const themeKey='helmdesk.theme',brightnessKey='helmdesk.brightness';
+let brightness;
+function paintBrightness() {
+  const dark=brightness==='dark'||(brightness!=='light'&&systemDark.matches);
+  document.documentElement.dataset.brightness=dark?'dark':'light';
+}
+systemDark.addEventListener('change',paintBrightness);
+function appearance(key,value) {
+  if(key===themeKey) document.documentElement.dataset.theme=
+    ['studio','charcoal','capsule'].includes(value)?'studio':['air','clean'].includes(value)?'air':'minimal';
+  if(key===brightnessKey) { brightness=value; paintBrightness(); }
+}
+paintBrightness();
 function mount() {
+  $("#save-result").textContent="";
   view?.port.close(); view?.frame.remove(); view=null;
-  if(!model.selected) { update(model); render(); return; }
+  if(!model.selected) { appearance(themeKey,null); appearance(brightnessKey,null); update(model); render(); return; }
   const a=auth,local=model.selected!=='installation';
   const prefix='mc:'+boot.namespace+':'+model.selected+':',values={};
   try {
     for(const k of Object.keys(localStorage)) if(k.startsWith(prefix) && validKey(k.slice(prefix.length))) values[k.slice(prefix.length)]=localStorage.getItem(k);
     if(!local) values['mc-collection:personal']??=localStorage.getItem('mc-collection:personal');
   } catch {}
+  appearance(themeKey,values[themeKey]);
+  appearance(brightnessKey,values[brightnessKey]);
+  update(model);
   const frame=node('iframe',''),{port1:port,port2}=new MessageChannel();
   const current=()=>auth===a && !lost && view?.port===port;
   const post=m=>port.postMessage({...m,generation:a.generation,run:a.run});
@@ -318,6 +416,7 @@ function mount() {
     if(m.type==='ready') { if(concealed) concealed.hidden=false; else frame.hidden=false; update(model); return; }
     if(m.type==='open') return openLink(m.url,()=>current() && !v.lock);
     if(m.type==='store' && validKey(m.key)) {
+      if(m.value===null || (typeof m.value==='string' && m.value.length<100000)) appearance(m.key,m.value);
       if(m.value===null) localStorage.removeItem(prefix+m.key);
       else if(typeof m.value==='string' && m.value.length<100000) localStorage.setItem(prefix+m.key,m.value);
     }
@@ -336,7 +435,7 @@ function mount() {
     try {
       const result=m.call.method==='GET'?await readData(m.call):await api('data',m.call);
       if(!result.state) {
-        if(save) outcome.textContent='';
+        if(save && current()) outcome.textContent='';
         return reply(result);
       }
       showOutcome(result.state,{code:409,action:'data'});
@@ -350,9 +449,10 @@ function mount() {
         // 응답만 놓쳤으면 본문이 설정을 다시 읽어 결과를 확인한다.
         if(lost || !e.temporary && (state==='unknown' || state==='pending')) return showOutcome(state,e);
         try { await steady('list',{},same); } catch(x) { return showOutcome(state,x); }
+        if(!same()) return;
         if(state==='rejected') { outcome.textContent=''; return reply({code:409,value:{}}); }
-        // Active registration: retain the frame's revision and content readback.
         outcome.textContent='';
+        return reply({code:503,value:{receipt:state}});
       }
       if(!current()) return;
       reply({code:503,value:{error:e.temporary&&m.call.method!=='GET'?'응답을 받지 못했습니다. 이미 처리됐을 수 있으니 목록을 확인한 뒤 다시 보내세요.':'연결을 확인하세요.'}});
@@ -361,7 +461,7 @@ function mount() {
     }
     function showOutcome(state,e) {
       if(auth!==a || view!==v) return;
-      outcome.textContent=state==='committed'?'이 공간에 탭 설정을 저장했습니다.':
+      outcome.textContent=state==='committed'?'저장 요청은 처리됐습니다. 현재 설정은 확인하지 못했습니다.':
         state==='rejected'?'탭 설정 저장이 거절됐습니다.':'탭 설정 저장 여부를 확인할 수 없습니다. 다시 보내지 않았습니다.';
       if(!lost) offline(e);
     }
@@ -426,7 +526,10 @@ async function switchTo(ticket,target,version,trusted) {
 addEventListener('storage',e=>{
   if(!view||lost||view.lock||!e.key?.startsWith(view.prefix)) return;
   const key=e.key.slice(view.prefix.length);
-  if(['helmdesk.theme','helmdesk.brightness'].includes(key)) view.post({type:'theme',key,value:e.newValue});
+  if(key===themeKey||key===brightnessKey) {
+    appearance(key,e.newValue);
+    view.post({type:'theme',key,value:e.newValue});
+  }
 });
 addEventListener('pageshow',e=>{if(e.persisted) offline(Error('뒤로 가기로 다시 연 화면입니다.'));});
 addEventListener('beforeunload',e=>{if((editing||lost)&&!discarding) e.preventDefault();});
