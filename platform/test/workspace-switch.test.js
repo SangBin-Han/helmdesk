@@ -8,8 +8,9 @@ const {isolatedEnv}=require('./helpers/isolated-env');
 const source=path.resolve(__dirname,'..');
 function fixture(base,letter,port,mode) {
   const root=path.join(base,letter);
-  for(const d of ['platform','settings','ledger','runs/MC-1','reports']) fs.mkdirSync(path.join(root,d),{recursive:true});
+  for(const d of ['platform','settings','ledger','decisions','runs/MC-1','reports']) fs.mkdirSync(path.join(root,d),{recursive:true});
   const write=(file,value)=>fs.writeFileSync(path.join(root,file),typeof value==='string'?value:JSON.stringify(value));
+  write('decisions/D901.md','---\nproject: demo\nstatus: answered\n---\n## 질문\nOnly-'+letter+'\n');
   write('projects.md','| demo | ledger/demo.md | sample | | | |\n');
   write('ledger/demo.md','## MC-1 Only-'+letter+'\n- 상태: 진행 중\n- 사용자 할 일: 확인 runs/MC-1/report.md\n');
   write('runs/MC-1/report.md','Only-'+letter);
@@ -236,6 +237,16 @@ test('managed sessions',async t=>{
   }
   const check=async letter=>{
     const r=await data();
+    const home=await data('state',{view:'home'});
+    assert.equal(home.code,200);
+    assert.match(JSON.stringify(home.value.projects),new RegExp('Only-'+letter));
+    assert.doesNotMatch(JSON.stringify(home.value),/DEVICE_CANARY|ENV_CANARY|localRoot/);
+    const summary=await data('state',{view:'summary'});
+    assert.equal(summary.value.decisions[0].sections['질문'],'Only-'+letter);
+    assert.equal((await data('state',{decision:'D901'})).value.decision.sections['질문'],'Only-'+letter);
+    const notice=await data('state',{view:'version'});
+    assert.deepEqual(Object.keys(notice.value),['version']);
+    assert.equal((await data('state',{kind:'decision',q:'Only-'+letter})).value.rows.length,1);
     assert.equal(r.code,200);assert.equal(r.value.projects[0].tasks[0].title,'Only-'+letter);
     assert.equal(r.value.roleDefaults.worker.service,({A:'claude',B:'codex',C:'antigravity'})[letter]);
     assert.doesNotMatch(JSON.stringify(r.value),/DEVICE_CANARY|ENV_CANARY|localRoot/);
@@ -248,6 +259,80 @@ test('managed sessions',async t=>{
     else assert.doesNotMatch(JSON.stringify(report),/DEVICE_CANARY|INTERNAL_CANARY|BY_CANARY|FROM_CANARY/);
   };
   await select('installation');await check('A');await probe(false);
+  // Both transports use the real handler, synthetic installation and no connectors.
+  const tabFile=path.join(A,'settings/tabs.json');
+  const connector=path.join(A,'settings/integrations.json');
+  const initialConnector=fs.readFileSync(connector);
+  const sharedId=uuid();
+  async function checkKeys(endpoint,requestHeaders,file,body,envelope=x=>x) {
+    const before=fs.existsSync(file)?fs.readFileSync(file):null;
+    for(const key of ['order','ord\\u0065r']) {
+      const raw=JSON.stringify(envelope(body)).replace('"order":','"'+key+'":[],"order":');
+      const response=await fetch(endpoint,{method:'POST',headers:requestHeaders,body:raw});
+      assert.equal(response.status,400);
+      assert.deepEqual(fs.existsSync(file)?fs.readFileSync(file):null,before);
+    }
+  }
+  for(const managed of [false,true]) {
+    const sendTabs=async body=>{
+      if(managed)return (await data('settings/tabs',{},body)).code;
+      return (await fetch(url+'/api/settings/tabs',{method:'POST',headers,body:typeof body==='string'?body:JSON.stringify(body)})).status;
+    };
+    const state=async()=>managed?(await data()).value:(await (await fetch(url+'/api/state')).json());
+    const read=async()=>{const s=await state();assert.equal(s.integrations.features.prTab,false);return s.tabs;};
+    const old=async(extra={})=>({baseRevision:(await read()).revision,saveId:uuid(),start:'',hidden:['later'],order:['future','mine'],...extra});
+    const stale=await old();
+    if(managed) await checkKeys(url+'/api/workspaces/data',{...headers,'x-workspace':a.doc,'x-access':a.secret,
+      'x-generation':String(a.generation),'x-recovery':a.recovery,'x-run':a.run,'x-write':'1'},tabFile,stale,
+      body=>({method:'POST',route:'settings/tabs',query:{},body}));
+    else await checkKeys(url+'/api/settings/tabs',headers,tabFile,stale);
+    assert.equal(await sendTabs(await old()),200);
+    assert.deepEqual((await read()).workTypes,['general']);
+    assert.equal(await sendTabs(stale),409);
+    fs.writeFileSync(tabFile,'{"start":""}');
+    assert.equal(await sendTabs(await old()),200);
+    assert.ok(!Object.hasOwn(await read(),'workTypes'));
+    const prior=await old();
+    const workTypes=['development','design'];
+    const request={baseRevision:prior.baseRevision,saveId:uuid(),workTypes};
+    assert.equal(await sendTabs(request),200);
+    assert.deepEqual((await read()).order,['future','mine']);
+    assert.deepEqual((await read()).hidden,['later']);
+    assert.equal(await sendTabs(await old({saveId:request.saveId})),409);
+    assert.equal(await sendTabs(prior),409);
+    assert.equal(await sendTabs(await old()),200);
+    const edit=await old({saveId:managed?sharedId:uuid(),start:'mine',workTypes:['design']});
+    assert.equal(await sendTabs(edit),200);
+    assert.equal(await sendTabs(await old({workTypes:['planning']})),200);
+    const snapshot=await read(), bytes=fs.readFileSync(tabFile);
+    assert.deepEqual(snapshot.workTypes,['planning']);
+    assert.equal(await sendTabs({...edit,baseRevision:snapshot.revision}),409);
+    assert.deepEqual(fs.readFileSync(tabFile),bytes);
+    assert.deepEqual(await read(),snapshot);
+    assert.equal(await sendTabs(await old({workTypes})),200);
+    const good=fs.readFileSync(tabFile);
+    assert.deepEqual(JSON.parse(good).workTypes,workTypes);
+    assert.deepEqual((await read()).workTypes,workTypes);
+    assert.equal(await sendTabs(await old({extra:true})),managed?403:400);
+    if(!managed)assert.equal(await sendTabs(JSON.stringify(await old()).replace('{','{"start":"mine",')),400);
+    const invalid=[[],null,42,'general',['development',false],['design','design'],['bad'],['__proto__'],['general\n'],[['design']],{}];
+    for(const value of invalid)assert.equal(await sendTabs(await old({workTypes:value})),400);
+    assert.deepEqual(fs.readFileSync(tabFile),good);
+    const fallback=await old();
+    for(const bad of ['{}','{','{"hidden":[0]}','{"start":null}','{"start":"","saveId":42}',
+      '{"start":"","st\\u0061rt":"mine"}',Buffer.of(255),...invalid.map(workTypes=>JSON.stringify({start:'',workTypes}))]){
+      fs.writeFileSync(tabFile,bad);
+      const broken=await read();
+      assert.equal(broken.saved,false);assert.equal(broken.revision,null);
+      assert.equal(await sendTabs(await old()),400);
+      assert.equal(await sendTabs({...fallback,saveId:uuid()}),409);
+      assert.deepEqual(fs.readFileSync(tabFile),Buffer.from(bad));
+    }
+    fs.writeFileSync(tabFile,good);
+    assert.deepEqual((await read()).workTypes,workTypes);
+    assert.deepEqual(fs.readFileSync(connector),initialConnector);
+    fs.unlinkSync(tabFile);
+  }
   const change=(file,extra)=>{
     const original=fs.readFileSync(file);
     fs.writeFileSync(file,JSON.stringify({...JSON.parse(original),...extra}));
@@ -297,9 +382,15 @@ test('managed sessions',async t=>{
   const replay=await preview('edit','installation',A,'renamed');
   const old=await select(b.row.id);await check('B');await probe(true,old);
   assert.equal((await data('state',{},null,old)).code,409);
+  for(const query of [{view:'home'},{view:'summary'},{view:'version'},{decision:'D901'},{kind:'decision',q:'Only-A'}])
+    assert.equal((await data('state',query,null,old)).code,409);
+  assert.equal((await fetch(cliURL+'/api/state?view=version')).status,409);
   for(const op of ['request','decisions/D1/answer','auto-restart']) assert.equal((await data(op,{},{})).code,403);
   assert.equal((await data('state',{workspaces:'1'})).code,403);
   await select(b.row.id,second);
+  await checkKeys(cliURL+prefix+'/api/settings/tabs',{'x-decision-page':'1'},path.join(B,'settings/tabs.json'),
+    {order:['mine'],saveId:uuid(),baseRevision:(await data()).value.tabs.revision});
+  assert.equal((await data('settings/tabs',{},{saveId:sharedId,baseRevision:(await data()).value.tabs.revision,workTypes:['general']})).code,200);
   const baseRevision=(await data()).value.tabs.revision;
   const save={baseRevision,saveId:uuid(),start:'mine'};
   const receipt=(saveId,s=second)=>post('receipt',{saveId},s);

@@ -91,6 +91,25 @@ function boot() {
     return p;
   };
   cp.spawnSync = () => ({ status: 1, stdout: '', stderr: '' });
+  // Exercise the original two-sample algorithm explicitly, including overlapping generations.
+  // Only this child has a sampling endpoint. Real reads use the separately tested collector.
+  const http=require('http'),proto=http.Server.prototype,emit=proto.emit;
+  const api=require(require('path').join(require('path').dirname(process.argv[1]),'state-collector'));
+  let sample;
+  const make=api.collector;
+  api.collector=opts=>{
+    sample=opts.sample;
+    return make({...opts,enabled:false});
+  };
+  proto.emit=function(event,...args){
+    if(event==='request' && args[0].url==='/test-observe'){
+      const res=args[1];
+      sample().then(({sessions,verifiedSessions})=>res.end(JSON.stringify({sessions,verifiedSessions})),
+        ()=>res.end(JSON.stringify({sessions:[],verifiedSessions:false})));
+      return true;
+    }
+    return emit.call(this,event,...args);
+  };
   require(process.argv[1]);
 }
 
@@ -144,6 +163,7 @@ async function isolated(t, dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mc7-')))
 module.exports = { fixture, isolated, addr, dispatch };
 
 async function state(h, status = 200, partial = false) {
+  const observation=await (await fetch(h.url+'/test-observe')).json();
   const r = await fetch(h.url + '/api/state');
   assert.equal(r.status, status);
   assert.equal(r.headers.get('cache-control'), 'no-store');
@@ -156,7 +176,10 @@ async function state(h, status = 200, partial = false) {
     assert.ok(page.dependencies.failures.some(f => f.source === 'ledger'));
     assert.ok(!page.projects.some(p => p.name === 'zzz'));
   }
-  const rows = page.sessions || [];
+  assert.deepEqual(page.sessions,[]);
+  assert.equal(page.verifiedSessions,false);
+  assert.ok(!/SYNTHETIC_PRIVATE_MARKER|PM control|ctx_|task_\d|run_\d|term_|Quick safety check|session\d|inc\d|"said"|"doing"|"prompt"/.test(JSON.stringify(observation)));
+  const rows = observation.sessions;
   for (const row of rows) assert.match(row.terminalTag, /^[a-f0-9]{8}$/);
   assert.equal(new Set(rows.map(x => x.terminalTag)).size, rows.length);
   assert.ok(h.calls().every(c => ['terminal list','terminal read','worktree ps','orchestration worker-list'].includes(c.args.slice(0,2).join(' '))));
@@ -497,6 +520,8 @@ if (require.main === module) {
 
   test('현재·보관 작업에서 명시된 PR만 표시한다', async t => {
     const h = await isolated(t);
+    h.write('settings/tabs.json', JSON.stringify({workTypes:['development'],start:'',hidden:[],order:[]}));
+    h.write('settings/integrations.json', JSON.stringify({code:'github'}));
     const day = new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10);
     const first = 'https://github.com/example/first/pull/1';
     const second = 'https://github.com/example/second/pull/2';

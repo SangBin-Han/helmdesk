@@ -31,7 +31,7 @@ function run(t, script, args, reject = false, changeConfig) {
   const platform = path.join(root, 'platform');
   fs.mkdirSync(platform);
   // start.js가 start-pm.js의 함수를 쓴다(AP-59).
-  for (const file of new Set([script, 'config.js', 'start-pm.js'])) {
+  for (const file of new Set([script, 'tab-settings.js', 'config.js', 'start-pm.js'])) {
     fs.copyFileSync(path.join(__dirname, '..', file), path.join(platform, file));
   }
   // AP-81: 이 PC의 platform/config.json을 쓰지 않는다. PC마다 AI 서비스가 달라도 같은 결과가 나오게 시험용 설정을 쓴다.

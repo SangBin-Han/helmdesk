@@ -33,7 +33,42 @@ const SOURCE_ORDER = ['slack', 'gmail', 'notion', 'alerts'];
 
 const file = root => path.join(root, 'settings', 'integrations.json');
 const byId = id => CONNECTORS.find(c => c.id === id) || null;
-const cache = new Map(); // root → { mtime, cfg }
+const { createHash, randomUUID } = require('crypto');
+const tabs = require('../tab-settings');
+const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+function stamp(f, dir=false) {
+  const s = fs.lstatSync(f, {bigint:true, throwIfNoEntry:false});
+  if (!s) return null;
+  if (dir ? !s.isDirectory() : !s.isFile() || s.nlink !== 1n) throw Error('unsafe settings');
+  return [s.dev,s.ino,s.ctimeNs,s.size].join('/');
+}
+const valid = (kind,id) => id === 'none' || byId(id)?.kind === kind;
+function stored(root, display=false) {
+  const f = file(root);
+  if (fs.realpathSync(root) !== root) throw Error('unsafe root');
+  const id = stamp(path.dirname(f),true) && stamp(f);
+  if (!id) return display ? {} : {raw:{}, revision:digest([root,null]), saved:false};
+  const text = new TextDecoder('utf8',{fatal:true}).decode(fs.readFileSync(f));
+  const raw = JSON.parse(text);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || stamp(f)!==id) throw Error('invalid settings');
+  // A bad code value must not restore disabled mail, chat, document or inbox sources.
+  if (display) {
+    const clean = {inbox:{}};
+    for (const {id} of KINDS) if (id!=='code' && valid(id,raw[id])) clean[id]=raw[id];
+    for (const id of SOURCE_ORDER) if (raw.inbox?.[id]===false) clean.inbox[id]=false;
+    return clean;
+  }
+  if (Object.keys(raw).some(k => ![...KINDS.map(k=>k.id),'inbox','savedAt'].includes(k)) ||
+      KINDS.some(k=>Object.hasOwn(raw,k.id) && !valid(k.id,raw[k.id])) ||
+      ('savedAt' in raw && typeof raw.savedAt !== 'string') ||
+      ('inbox' in raw && (!raw.inbox || typeof raw.inbox !== 'object' || Array.isArray(raw.inbox) ||
+        Object.entries(raw.inbox).some(([k,v])=>!SOURCE_ORDER.includes(k)||typeof v!=='boolean'))))
+    throw Error('invalid settings');
+  // Count encoded keys too, including escaped duplicates.
+  const keys = text.match(/"(?:[^"\\]|\\.)*"\s*:/g) || [];
+  if (keys.length !== Object.keys(raw).length + Object.keys(raw.inbox || {}).length) throw Error('duplicate key');
+  return {raw, revision:digest([root,id,text]), saved:true};
+}
 
 function defaults() {
   const cfg = { inbox: {}, saved: false };
@@ -41,58 +76,73 @@ function defaults() {
   for (const s of SOURCE_ORDER) cfg.inbox[s] = true;
   return cfg;
 }
-// 파일이 없거나 깨졌으면 모두 켜짐(지금까지의 동작). saved는 파일을 읽었는지다.
 function load(root) {
-  let mtime = 0;
-  try { mtime = fs.statSync(file(root)).mtimeMs; } catch { cache.delete(root); return defaults(); }
-  const c = cache.get(root);
-  if (c && c.mtime === mtime) return c.cfg;
   const cfg = defaults();
+  cfg.code = 'none';
   try {
-    const raw = JSON.parse(fs.readFileSync(file(root), 'utf8'));
-    for (const k of KINDS) {
-      const v = raw[k.id];
-      if (v === 'none' || (byId(v) && byId(v).kind === k.id)) cfg[k.id] = v;
+    const {raw,saved,revision} = stored(root);
+    return {...cfg,...raw,saved,revision,inbox:{...cfg.inbox,...raw.inbox}};
+  } catch {
+    try {
+      const safe = stored(root,true);
+      return {...cfg,...safe,code:'none',inbox:{...cfg.inbox,...safe.inbox},revision:null};
+    } catch { return {...cfg,revision:null}; }
+  }
+}
+function connector(root, kind) { return byId(load(root)[kind]); }
+function capabilities(root, local=false) {
+  const features = Object.fromEntries(Object.keys(FEATURES).map(k=>[k,false]));
+  const off = {features,host:null,version:null};
+  if (local) return off;
+  try {
+    const cfg = stored(root);
+    const host = byId(cfg.raw.code);
+    if (!Object.hasOwn(cfg.raw,'code') || host?.kind !== 'code') return off;
+    const f = path.join(root,'settings','tabs.json');
+    const id = stamp(f);
+    if (!id) return off;
+    const t = tabs.load(root);
+    if (!t.saved || !t.revision || stamp(f)!==id) return off;
+    // An older reader that drops an explicit selection cannot identify a legacy user.
+    const text = fs.readFileSync(f,'utf8');
+    const raw = JSON.parse(text);
+    if (!tabs.uniqueKeys?.(text,raw)) return off;
+    if (stamp(f)!==id || Object.hasOwn(raw,'workTypes') !== Object.hasOwn(t,'workTypes')) return off;
+    if (Object.hasOwn(t,'workTypes')) {
+      const w = t.workTypes;
+      if (!Array.isArray(w) || !w.includes('development') || new Set(w).size!==w.length ||
+          !w.every(k=>['general','development','design','planning'].includes(k)) ||
+          JSON.stringify(w)!==JSON.stringify(raw.workTypes)) return off;
     }
-    for (const s of SOURCE_ORDER) if (raw.inbox && raw.inbox[s] === false) cfg.inbox[s] = false;
-    cfg.saved = true;
-  } catch { /* 깨진 파일은 기본값으로 본다. 저장하면 다시 써진다. */ }
-  cache.set(root, { mtime, cfg });
-  return cfg;
+    for (const [key,feature] of Object.entries(FEATURES))
+      features[key] = feature.kind===host.kind && feature.needs.every(n=>n==='deployCheck' ? host[n]===true : typeof host[n]==='function');
+    return {features,host,version:digest([root,id,t.revision,cfg.revision,features])};
+  } catch { return off; }
 }
-// 종류에 고른 연결. "없음"이면 null.
-function connector(root, kind) { const v = load(root)[kind]; return v === 'none' ? null : byId(v); }
-function on(root, feature) {
-  const f = FEATURES[feature];
-  if (!f) return true;
-  const c = connector(root, f.kind);
-  return !!c && f.needs.every(n => !!c[n]);
-}
+function on(root, feature) { return capabilities(root).features[feature] === true; }
 // 출처 상태: none(연동 없음, 화면에 안 보임), off(사용자가 끔), on.
-function source(root, id) {
-  const cfg = load(root);
+function source(root, id, cfg=load(root)) {
   const c = CONNECTORS.find(x => x.inbox.some(s => s.id === id) && cfg[x.kind] === x.id);
   if (!c) return 'none';
   return cfg.inbox[id] === false ? 'off' : 'on';
 }
 const sourcesOn = root => SOURCE_ORDER.filter(id => source(root, id) === 'on');
 // 새 사본: 설정 파일이 없고 장부도 projects.md의 프로젝트 줄도 없다. 설정 파일이 없어도 프로젝트가 있으면(이미 쓰던 PC) 처음 실행이 아니다.
-function firstRun(root) {
-  if (load(root).saved) return false;
+function firstRun(root, cfg=load(root)) {
+  if (cfg.saved) return false;
   try { if (fs.readdirSync(path.join(root, 'ledger')).some(n => n.endsWith('.md'))) return false; } catch { /* 장부 폴더가 없다. */ }
   let text = '';
   try { text = fs.readFileSync(path.join(root, 'projects.md'), 'utf8'); } catch { return true; }
   return !text.split(/\r?\n/).some(l => /^\|\s*[a-z0-9][a-z0-9-]{0,40}\s*\|/.test(l));
 }
 
-function view(root) {
+function view(root, local=false) {
   const cfg = load(root);
-  const features = {};
-  for (const id of Object.keys(FEATURES)) features[id] = on(root, id);
+  const {features} = capabilities(root,local);
   const sources = {};
-  for (const id of SOURCE_ORDER) sources[id] = source(root, id);
+  for (const id of SOURCE_ORDER) sources[id] = source(root, id, cfg);
   return {
-    saved: cfg.saved, firstRun: firstRun(root), features, sources,
+    revision: cfg.revision, saved: cfg.saved, firstRun: firstRun(root,cfg), features, sources,
     kinds: KINDS.map(k => ({
       id: k.id, name: k.name, value: cfg[k.id], planned: k.planned,
       options: CONNECTORS.filter(c => c.kind === k.id).map(c => ({ id: c.id, name: c.name, inbox: c.inbox.map(s => ({ ...s, on: cfg.inbox[s.id] !== false })) })),
@@ -104,26 +154,37 @@ function view(root) {
 // 페이지의 저장. 레지스트리에 있는 값만 받는다. [상태 코드, 응답]을 반환한다.
 function save(root, body) {
   if (!body || typeof body !== 'object') return [400, { error: '설정 형식이 틀립니다.' }];
-  const cur = load(root);
-  const out = {};
+  let cur;
+  const conflict = [409,{error:'연동 설정을 다시 확인하세요. 기존 파일은 변경하지 않았습니다.'}];
+  try { cur = stored(root); } catch { return conflict; }
+  if (Array.isArray(body) || Object.keys(body).some(k=>!['code','mail','chat','docs','inbox','codeRevision'].includes(k)))
+    return [400,{error:'연동 설정 항목을 확인하세요.'}];
+  // 명시한 버전은 연결 해제와 부분 저장에도 적용한다.
+  if (Object.hasOwn(body,'codeRevision') && body.codeRevision !== cur.revision) return conflict;
+  const out = {...cur.raw};
   for (const k of KINDS) {
-    const v = body[k.id] === undefined ? cur[k.id] : body[k.id];
-    if (v !== 'none' && !(byId(v) && byId(v).kind === k.id)) return [400, { error: `${k.name} 값이 틀립니다.` }];
+    if (!Object.hasOwn(body,k.id)) continue;
+    const v = body[k.id];
+    if (!valid(k.id,v)) return [400,{error:'연동 종류를 확인하세요.'}];
+    if (k.id==='code' && v!==cur.raw.code && v!=='none' && body.codeRevision!==cur.revision) return conflict;
     out[k.id] = v;
   }
-  out.inbox = {};
-  for (const s of SOURCE_ORDER) {
-    const v = body.inbox && body.inbox[s] !== undefined ? body.inbox[s] : cur.inbox[s];
-    if (typeof v !== 'boolean') return [400, { error: `인박스 출처 ${s} 값이 틀립니다.` }];
-    out.inbox[s] = v;
+  if ('inbox' in body) {
+    if (!body.inbox || typeof body.inbox!=='object' || Array.isArray(body.inbox) ||
+        Object.entries(body.inbox).some(([k,v])=>!SOURCE_ORDER.includes(k)||typeof v!=='boolean'))
+      return [400,{error:'인박스 출처를 확인하세요.'}];
+    out.inbox = {...cur.raw.inbox,...body.inbox};
   }
   out.savedAt = new Date().toISOString();
-  const f = file(root), tmp = `${f}.${process.pid}.tmp`;
-  fs.mkdirSync(path.dirname(f), { recursive: true });
-  fs.writeFileSync(tmp, JSON.stringify(out, null, 2), 'utf8');
-  fs.renameSync(tmp, f);
-  cache.delete(root);
+  const f = file(root), tmp = f+'.'+randomUUID()+'.tmp';
+  fs.mkdirSync(path.dirname(f), {recursive:true});
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(out,null,2), {flag:'wx',mode:0o600});
+    if (stored(root).revision!==cur.revision) return conflict;
+    fs.renameSync(tmp,f);
+  } catch { return conflict; }
+  finally { try { fs.unlinkSync(tmp); } catch {} }
   return [200, { ok: true, integrations: view(root) }];
 }
 
-module.exports = { CONNECTORS, KINDS, FEATURES, SOURCE_ORDER, load, connector, on, source, sourcesOn, firstRun, view, save, file };
+module.exports = { capabilities, CONNECTORS, KINDS, FEATURES, SOURCE_ORDER, load, connector, on, source, sourcesOn, firstRun, view, save, file };

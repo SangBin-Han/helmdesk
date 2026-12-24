@@ -21,7 +21,7 @@ class Node {
 async function startShell(port = '4517') {
   const s = { opened: [], timers: [], active: true, now: 5000, generation: 0, ports: [], frames: [], rows: ['installation', 'other'], selected: null };
   const cache = {}, document = {
-    body: new Node('body'), createElement: t => new Node(t),
+    documentElement: { dataset: {} }, body: new Node('body'), createElement: t => new Node(t),
     querySelector: q => cache[q] ??= Object.assign(new Node(q), { open: false }) };
   document.body.append = f => s.frames.push(f);
   class MessageChannel { constructor() { this.port1 = { sent: [], postMessage(m) { this.sent.push(m); }, close() {} }; this.port2 = {}; s.ports.push(this.port1); } }
@@ -36,9 +36,9 @@ async function startShell(port = '4517') {
     .replace('/*BOOT*/', JSON.stringify({ seed: 's', namespace: 'n', source: Buffer.from('<head></head>').toString('base64') }));
   const window = { open: (...a) => { s.opened.push(a); return null; } };
   s.shell = Function('document', 'window', 'navigator', 'location', 'performance', 'fetch', 'MessageChannel', 'localStorage', 'setInterval', 'setTimeout', 'clearTimeout',
-    'addEventListener', 'requestAnimationFrame', code + '\nreturn {linkAddress, offline, go: t => perform(() => switchTo("t", t, 1, false))}')(
+    'addEventListener', 'requestAnimationFrame', 'matchMedia', code + '\nreturn {linkAddress, offline, go: t => perform(() => switchTo("t", t, 1, false))}')(
     document, window, { get userActivation() { return { isActive: s.active }; } }, new URL(`http://127.0.0.1:${port}/`), { now: () => s.now }, fetch, MessageChannel, {},
-    () => 0, (f, ms) => { if (ms === 50) s.timers.push(f); return 0; }, () => {}, () => {}, () => 0);
+    () => 0, (f, ms) => { if (ms === 50) s.timers.push(f); return 0; }, () => {}, () => {}, () => 0, () => ({ matches: false, addEventListener() {} }));
   await tick();
   assert.equal(s.frames.length, 1, '본문이 뜨지 않았다');
   s.send = (url, extra = {}, p = s.ports.at(-1)) => p.onmessage({ data: { type: 'open', url, generation: s.generation, run: 'r' + s.generation, ...extra } });

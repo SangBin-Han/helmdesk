@@ -122,7 +122,8 @@ function createDisplay({ root, orca, workerCtxs, stopReason }) {
   const formerWorkers = new Set();
   let generation = 0;
 
-  async function query(args, key, limit) {
+  async function query(args, key, limit, allowed) {
+    requireProof(allowed());
     const r = await orca([...args, '--limit', String(limit), '--json'], 4000);
     requireProof(r.ok);
     const response = JSON.parse(r.out), p = response.result, list = p[key];
@@ -139,10 +140,10 @@ function createDisplay({ root, orca, workerCtxs, stopReason }) {
     return list;
   }
 
-  async function sample(book) {
+  async function sample(book, allowed, inventory) {
     const [tabs, trees, ...pages] = await Promise.all([
-      query(['terminal', 'list'], 'terminals', 500), query(['worktree', 'ps'], 'worktrees', 500),
-      ...states.map(st => query(['orchestration', 'worker-list', '--terminal-state', st, '--full'], 'workers', 100)),
+      query(['terminal', 'list'], 'terminals', 500, allowed), query(['worktree', 'ps'], 'worktrees', 500, allowed),
+      ...states.map(st => query(['orchestration', 'worker-list', '--terminal-state', st, '--full'], 'workers', 100, allowed)),
     ]);
     const byHandle = unique(tabs, 'handle');
     const all = trees.flatMap(t => t.agents.map(a => ({ ...a, tree: t.worktreeId, host: t.hostId })));
@@ -226,11 +227,20 @@ function createDisplay({ root, orca, workerCtxs, stopReason }) {
       if (/^You are (?:working inside Orca|a worker started)/.test(a.prompt) && !workers.has(a.address) &&
           book.managers.has(a.address)) unsure.add(book.managers.get(a.address));
     }
+    if (inventory) {
+      inventory.live = new Set(tabs.filter(t => t.executionHostId === 'local' &&
+        t.connected === true && !t.orphaned).map(t => t.handle));
+      inventory.tasks = new Map();
+      for (const a of agents) {
+        const id = [a.taskTitle, a.conversationName].join(' ').match(/[A-Z]{1,6}-\d{1,4}/)?.[0];
+        if (id) inventory.tasks.set(a.address, id);
+      }
+    }
     return rows.filter(r => r.role !== 'pm' || !unsure.has(r.project)).sort((a,b) => a.id.localeCompare(b.id));
   }
 
   // Invalidate pending readers before any fallible file I/O, including a later ledger EIO.
-  return async function display(readState) {
+  return async function display(readState, allowed=()=>true, inventory) {
     const request = ++generation, started = Date.now();
     let source;
     try { source = books(root); } catch { /* Keep unrelated page data available. */ }
@@ -240,11 +250,12 @@ function createDisplay({ root, orca, workerCtxs, stopReason }) {
     try {
       requireProof(snapshot);
       const book = ownership(snapshot, workerCtxs);
-      const first = await sample(book);
+      const first = await sample(book, allowed);
       requireProof(request === generation && books(root) === source);
       const reasons = new Map();
       await Promise.all(first.filter(r => r.role === 'worker' && r.state !== 'working' && r.since &&
         started - r.since >= 60000).slice(0, 8).map(async r => {
+        requireProof(request === generation && allowed() && books(root) === source);
         const screen = await orca(['terminal', 'read', '--terminal', r.h, '--screen', '--limit', '15'], 3000);
         if (screen.ok) {
           const { key, label } = stopReason(screen.out);
@@ -254,8 +265,8 @@ function createDisplay({ root, orca, workerCtxs, stopReason }) {
       // AP-78: blocked가 2분(STALL_DEFAULTS.blockedMin) 넘게 이어진 워커는 화면에서 다른 이유를 못 찾았으면 권한 확인 창이다.
       for (const r of first) if (r.role === 'worker' && r.state === 'blocked' && r.since && started - r.since >= BLOCKED_MS && !reasons.has(r.id))
         reasons.set(r.id, { key: 'permission', label: '권한 확인 창' });
-      requireProof(request === generation);
-      const last = await sample(book);
+      requireProof(request === generation && allowed());
+      const last = await sample(book, allowed, inventory);
       requireProof(request === generation && Date.now() - started < 12000 && books(root) === source &&
         JSON.stringify(first) === JSON.stringify(last));
       // Drop a row the page parser disagrees with, even when the captured bytes are stable.
@@ -277,4 +288,4 @@ function createDisplay({ root, orca, workerCtxs, stopReason }) {
     }
   };
 }
-module.exports = { createDisplay };
+module.exports = { createDisplay, books };

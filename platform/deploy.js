@@ -14,7 +14,7 @@ const DAY = 86400000;
 const PROD_WF = /(^|\/)(deploy_ecs|deploy_production_server|deploy_prod[a-z_]*)\.ya?ml$/i;
 const DEV_WF = /(^|\/)(setup_web_server|update_web_server|deploy_dev_server|deploy_dev[a-z_]*)\.ya?ml$/i;
 
-module.exports = function createDeploy({ GH, ROOT, enabled }) {
+module.exports = function createDeploy({ GH, ROOT, enabled, version }) {
   const TTL = Number(process.env.DEPLOY_TTL_MS || 15 * 60000);
   const CALL_CAP = Number(process.env.DEPLOY_CALL_CAP || 150);
   const DAYS = Number(process.env.DEPLOY_DAYS || 14);
@@ -31,14 +31,22 @@ module.exports = function createDeploy({ GH, ROOT, enabled }) {
   const results = new Map();  // url → { dev:{s,at}, prod:{s,at} }
   let ledger = [];            // [{ url, project, task, status }]
 
-  try { const c = JSON.parse(fs.readFileSync(CACHE, 'utf8')); contains = c.contains || {}; finals = c.finals || {}; } catch { /* 처음이다. */ }
+  const current = () => !!version && enabled?.()===true;
+  const denied = [409,{error:'현재 설정에서는 배포 확인을 사용할 수 없습니다.'}];
+  if (current()) try {
+    const c = JSON.parse(fs.readFileSync(CACHE,'utf8'));
+    if (c.version===version && current()) { contains = c.contains || {}; finals = c.finals || {}; }
+  } catch { /* 처음이다. */ }
   function saveCache() {
     try {
       const keys = Object.keys(contains);
       if (keys.length > 20000) keys.slice(0, keys.length - 20000).forEach(k => delete contains[k]);
-      const tmp = `${CACHE}.${process.pid}.tmp`;
+      const tmp = `${CACHE}.${require('crypto').randomUUID()}.tmp`;
+      if (!current()) return;
       fs.mkdirSync(path.dirname(CACHE), { recursive: true });
-      fs.writeFileSync(tmp, JSON.stringify({ contains, finals }), 'utf8');
+      if (!current()) return;
+      fs.writeFileSync(tmp, JSON.stringify({ version, contains, finals }), {flag:'wx'});
+      if (!current()) { fs.unlinkSync(tmp); return; }
       fs.renameSync(tmp, CACHE);
     } catch (e) { console.error('배포 확인 캐시 저장 실패:', e.message); }
   }
@@ -48,7 +56,7 @@ module.exports = function createDeploy({ GH, ROOT, enabled }) {
   class Budget extends Error {}
   function gh(args) {
     // enabled(): 연동 설정(AP-37). 실행 중에 코드 저장소를 "없음"으로 바꾸면 진행 중이던 주기도 다음 호출에서 멈춘다.
-    if (st.cycleCalls >= CALL_CAP || (enabled && !enabled())) throw new Budget();
+    if (st.cycleCalls >= CALL_CAP || !current()) throw new Budget();
     st.cycleCalls++; st.calls++;
     return new Promise(resolve => {
       let out = '', err = '', p;
@@ -58,7 +66,7 @@ module.exports = function createDeploy({ GH, ROOT, enabled }) {
       const timer = setTimeout(() => { p.kill(); resolve({ error: 'gh 응답 시간 초과' }); }, 30000);
       p.on('error', e => { clearTimeout(timer); resolve({ error: e.message }); });
       p.on('close', code => { clearTimeout(timer); resolve(code === 0 ? { out } : { out, error: (err.trim().split(/\r?\n/)[0] || `gh 종료 코드 ${code}`).slice(0, 200), notFound: /HTTP 404/.test(err) }); });
-    });
+    }).then(result=>{ if (!current()) throw new Budget(); return result; });
   }
   async function graphql(query, vars = {}) {
     const args = ['api', 'graphql', '-f', `query=${query}`];
@@ -252,6 +260,7 @@ module.exports = function createDeploy({ GH, ROOT, enabled }) {
     } catch (e) {
       if (e instanceof Budget) st.deferred = true; else err = String(e.message || e).slice(0, 200);
     } finally {
+      if (!current()) { st.busy = false; return; }
       st.error = err; if (!err) st.fetchedAt = new Date().toISOString();
       st.busy = false;
       saveCache();
@@ -278,8 +287,9 @@ module.exports = function createDeploy({ GH, ROOT, enabled }) {
   return {
     // projects 순회 결과 { url, project, task, status }를 받아 다음 갱신에 쓴다.
     setLedger(list) { ledger = list; },
-    badge(url) { return resultOf(url); },
+    badge(url) { return current() ? resultOf(url) : null; },
     view() {
+      if (!current()) return null;
       if (st.at === 0 || Date.now() - st.at >= TTL) refresh().catch(e => console.error('배포 확인 실패:', e && e.message));
       const led = new Map(ledger.map(x => [x.url.toLowerCase(), x]));
       const cutoff = Date.now() - DAYS * DAY;
@@ -313,6 +323,7 @@ module.exports = function createDeploy({ GH, ROOT, enabled }) {
     mark({ url, kind, undo }) {
       if (typeof url !== 'string' || !/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/\d+$/.test(url)) return [400, { error: 'PR 주소가 틀립니다.' }];
       if (kind !== 'dev' && kind !== 'prod') return [400, { error: 'kind는 dev 또는 prod입니다.' }];
+      if (!current()) return denied;
       const cp = prs.get(url.toLowerCase());
       if (cp) url = cp.url;
       const r = resultOf(url);
@@ -321,9 +332,12 @@ module.exports = function createDeploy({ GH, ROOT, enabled }) {
       all[url] = all[url] || {};
       if (undo) delete all[url][kind]; else all[url][kind] = new Date().toISOString();
       if (!Object.keys(all[url]).length) delete all[url];
-      const tmp = `${MARKS}.${process.pid}.tmp`;
+      const tmp = `${MARKS}.${require('crypto').randomUUID()}.tmp`;
+      if (!current()) return denied;
       fs.mkdirSync(path.dirname(MARKS), { recursive: true });
-      fs.writeFileSync(tmp, JSON.stringify(all, null, 1), 'utf8');
+      if (!current()) return denied;
+      fs.writeFileSync(tmp, JSON.stringify(all, null, 1), {flag:'wx'});
+      if (!current()) { fs.unlinkSync(tmp); return denied; }
       fs.renameSync(tmp, MARKS);
       return [200, { ok: true }];
     },

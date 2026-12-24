@@ -44,7 +44,7 @@ s = snap(proj(t('없음 (ctx_aa11 끝남)'), t('', '보안 ctx_bb22 끝남')), [
 assert.deepStrictEqual(restartSafety(s), { safe: true, reasons: [] });
 
 // 4. 연결: /api/state와 페이지
-assert.ok(src.includes('restart: LOCAL ? null : restartNow(s, orcaWorkerCache.data)'), '/api/state에 restart가 없다');
+assert.ok(src.includes('restart: LOCAL || !workers ? null : restartNow(s, workers)'), '/api/state에 restart가 없다');
 assert.ok(src.includes("url.pathname === '/api/restart-safety'"), '/api/restart-safety가 없다');
 const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
 assert.doesNotMatch(html, /\bid\s*=\s*["']?restart-(home|board)\b/i);
@@ -63,8 +63,8 @@ require('node:test')('변경 배너는 최신 판정만 표시하고 조회 실�
       remove() { banner.children = banner.children.filter(k => k !== this); } }),
     lastState: { restart: S({}) }, verNotice: false,
     fetch: async () => { throw Error('offline'); },
-    stateRead: 0, tipHide: noop, showProfile: noop, renderOps: noop, drawCollection: noop,
-    drawAlertLine: noop, homeError: noop, cardViews: new Map(), boardFilter: {}, logFilter: {}, localPrefix: ''
+    expireActivity: noop, composing:false, searchSeq: 0, stateRead: 0, tipHide: noop, showProfile: noop, renderOps: noop, drawCollection: noop,
+    drawAlertLine: noop, homeError: noop, clearDevelopment: noop, cardViews: new Map(), boardFilter: {}, logFilter: {}, localPrefix: ''
   };
   const functions = ['drawRestartLine', 'drawRestartBanner', 'load', 'loadVersion'].map(name =>
     html.match(new RegExp('(?:async )?function ' + name + '\\([^]*?\\n}'))[0]);

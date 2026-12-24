@@ -10,11 +10,32 @@ const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ap56-tabs-'))
 const fresh = () => fs.mkdtempSync(path.join(tmp, 'root-'));
 
 try {
+  {
+    const first=fresh(), second=fresh();
+    const idA=crypto.randomUUID();
+    const put=(dir,saveId,workTypes)=>tabs.save(dir,{baseRevision:tabs.load(dir).revision,saveId,workTypes})[0];
+    assert.strictEqual(put(first,idA,['design']),200);
+    assert.strictEqual(put(first,crypto.randomUUID(),['planning']),200);
+    const latest=tabs.load(first), bytes=fs.readFileSync(tabs.file(first));
+    assert.strictEqual(put(first,idA,['design']),409);
+    assert.deepStrictEqual(fs.readFileSync(tabs.file(first)),bytes);
+    assert.deepStrictEqual(tabs.load(first),latest);
+    assert.deepStrictEqual(latest.workTypes,['planning']);
+    assert.strictEqual(put(second,idA,['general']),200);
+    assert.strictEqual(put(first,crypto.randomUUID(),['design']),200);
+    assert(!Object.hasOwn(tabs.load(first),'previousSaveIds'));
+    const corrupt={...JSON.parse(bytes),previousSaveIds:[latest.saveId]};
+    fs.writeFileSync(tabs.file(first),JSON.stringify(corrupt));
+    assert.strictEqual(tabs.load(first).revision,null);
+    assert.strictEqual(tabs.save(first,{baseRevision:latest.revision,saveId:crypto.randomUUID()})[0],409);
+    assert.strictEqual(fs.readFileSync(tabs.file(first),'utf8'),JSON.stringify(corrupt));
+  }
+
   // 기본 탭(빈 값)으로 저장된다. 페이지가 보내는 모양 그대로다.
   let root = fresh();
   let [code, res] = save(root, { start: '', hidden: ['usage'], order: ['decisions', 'mine'] });
   assert.strictEqual(code, 200, `start '' 저장 실패: ${JSON.stringify(res)}`);
-  assert.deepStrictEqual(res.tabs, {revision:tabs.load(root).revision,saveId:res.tabs.saveId, start: '', hidden: ['usage'], order: ['decisions', 'mine'], saved: true });
+  assert.deepStrictEqual(res.tabs, {revision:tabs.load(root).revision,saveId:res.tabs.saveId, start: '', hidden: ['usage'], order: ['decisions', 'mine'], saved: true, workTypes: ["general"] });
   assert.strictEqual(JSON.parse(fs.readFileSync(tabs.file(root), 'utf8')).start, '');
 
   // start가 없어도 저장된다(기존 동작).

@@ -228,7 +228,8 @@ test('확인 → 업데이트: 화면에 보인 커밋으로만 fast-forward한�
   const c2 = x.publish({ 'CHANGELOG.md': log('0.4.0', '0.3.0', '0.2.0') }, 'v0.4.0');
   const [bad] = await x.up.apply('f'.repeat(40));
   assert.equal(bad, 409);
-  const [code, out] = await x.up.apply(c1);
+  assert.equal((await x.up.apply(c1))[0],503);
+  const [code, out] = await x.up.apply(c1,(root,target)=>root===x.dst && target===c1);
   assert.equal(code, 200, JSON.stringify(out));
   assert.equal(x.sh(x.dst, 'rev-parse', 'HEAD'), c1);
   assert.equal(x.up.lastUpdate().to, c1);
@@ -248,7 +249,7 @@ test('업데이트 중에는 확인을 건너뛴다', async t => {
   const before = x.up.status().checkedAt;
   assert.ok(before);
   x.publish({ 'CHANGELOG.md': log('0.4.0', '0.3.0', '0.2.0') }, 'v0.4.0');
-  const applying = x.up.apply(c1);
+  const applying = x.up.apply(c1,(root,target)=>root===x.dst && target===c1);
   assert.equal(x.up.status().applying, true);
   s = await x.up.check();
   assert.equal(s.checking, false, '업데이트 중에 fetch를 시작하지 않는다');
@@ -361,7 +362,7 @@ function bootServer() {
   require(process.argv[1]);
 }
 
-test('서버: 출처가 다른 POST를 거절하고, 확인 → 막는 이유 → 업데이트를 실행한다', async t => {
+test('서버: 다른 출처의 POST와 백업 미설정 상태의 업데이트를 거절한다', async t => {
   const http = require('node:http');
   const { once } = require('node:events');
   const { spawn } = require('node:child_process');
@@ -417,9 +418,9 @@ test('서버: 출처가 다른 POST를 거절하고, 확인 → 막는 이유 �
   for (let i = 0; i < 100 && (await req('GET', '/api/update')).body.checking; i++) await new Promise(r => setTimeout(r, 200));
   assert.equal((await post({ action: 'check' })).body.commit, c1, '끄는 동안 첫 확인이 돌았어도 다시 확인하면 같은 커밋이다');
   const applied = await post({ action: 'apply', commit: c1 });
-  assert.equal(applied.code, 200, JSON.stringify(applied.body));
-  assert.equal(x.sh(x.dst, 'rev-parse', 'HEAD'), c1);
-  assert.equal((await req('GET', '/api/update')).body.count, 0);
-  assert.equal((await post({ action: 'apply', commit: c1 })).code, 429, '같은 요청을 짧은 시간에 두 번 실행하지 않는다');
+  assert.equal(applied.code, 503, JSON.stringify(applied.body));
+  assert.notEqual(x.sh(x.dst, 'rev-parse', 'HEAD'), c1);
+  assert.equal((await req('GET', '/api/update')).body.count, 1);
+  assert.equal((await post({ action: 'apply', commit: c1 })).code, 503, '백업과 쓰기 권한 없이 재시도해도 거부한다');
   } finally { await stop(); }
 });

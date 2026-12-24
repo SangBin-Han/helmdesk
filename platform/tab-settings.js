@@ -20,24 +20,68 @@ function stamp(p, directory) {
   if (directory ? !st.isDirectory() : !st.isFile() || st.nlink !== 1n) throw Error('unsafe');
   return String(st.dev)+'/'+st.ino;
 }
-function load(root) {
+const workKeys = ['general','development','design','planning'];
+function validWork(value) {
+  return Array.isArray(value) && value.length > 0 && value.length <= workKeys.length &&
+    new Set(value).size === value.length && [...value].every(k=>workKeys.includes(k));
+}
+// Compare parsed and encoded key counts, including escaped spellings.
+function uniqueKeys(text,raw) {
+  let count=0;
+  const stack=[raw];
+  while(stack.length) {
+    const next=stack.pop();
+    if(!next || typeof next!=='object') continue;
+    if(!Array.isArray(next)) count+=Object.keys(next).length;
+    for(const v of Object.values(next)) if(v && typeof v==='object') stack.push(v);
+  }
+  let encoded=0;
+  for(const token of text.matchAll(/"(?:[^"\\]|\\.)*"\s*(:?)/g)) if(token[1]) encoded++;
+  return count===encoded;
+}
+function parseTabs(text) {
+  const raw=JSON.parse(text);
+  if (!raw || typeof raw!=='object' || Array.isArray(raw) ||
+      !uniqueKeys(text,raw) ||
+      !['start','hidden','order'].some(k=>Object.hasOwn(raw,k)) ||
+      (Object.hasOwn(raw,'start') && (typeof raw.start!=='string'||raw.start && !ID.test(raw.start))) ||
+      ['hidden','order'].some(k=>Object.hasOwn(raw,k) && (!Array.isArray(raw[k]) || ids(raw[k]).length!==raw[k].length)) ||
+      (Object.hasOwn(raw,'saveId') && (typeof raw.saveId!=='string'||!uuid.test(raw.saveId))) ||
+      (Object.hasOwn(raw,'workTypes') && !validWork(raw.workTypes)) ||
+      (raw.start && raw.hidden?.includes(raw.start))) throw Error('invalid');
+  if (Object.hasOwn(raw,'previousSaveIds')) {
+    const ids=raw.previousSaveIds;
+    if (!raw.saveId || !Array.isArray(ids) || ids.some(id=>typeof id!=='string' || !uuid.test(id)) ||
+        new Set([...ids,raw.saveId]).size!==ids.length+1) throw Error('invalid');
+  }
+  return raw;
+}
+function load(root) { return readTabs(root); }
+// 저장 이력은 잠금 안에서만 꺼내고 응답에는 현재 번호만 포함한다.
+function readTabs(root, used) {
   const empty = {start:'',hidden:[],order:[],saved:false};
   try {
     const id = stamp(root,true);
-    if (!id || fs.realpathSync(root)!==root) throw Error();
+    if (!id || fs.realpathSync(root)!==root) throw Error('unsafe');
     const f=file(root);
-    const exists=stamp(path.dirname(f),true) && stamp(f,false);
+    const folder=stamp(path.dirname(f),true);
+    const exists=folder && stamp(f,false);
     const text=exists ? new TextDecoder('utf8',{fatal:true}).decode(fs.readFileSync(f)) : null;
-    const revision=createHash('sha256').update(JSON.stringify([id,text])).digest('hex');
+    if (stamp(path.dirname(f),true)!==folder || (folder && stamp(f,false)!==exists)) throw Error('unsafe');
+    const revision=createHash('sha256').update(JSON.stringify([id,exists,text])).digest('hex');
     if (!exists) return {...empty,revision};
-    const raw=JSON.parse(text);
-    if (!raw || Array.isArray(raw) || typeof raw!=='object' ||
-        !['start','hidden','order'].some(k=>Object.hasOwn(raw,k)) ||
-        (raw.start!=null && (typeof raw.start!=='string'||raw.start && !ID.test(raw.start))) ||
-        ['hidden','order'].some(k=>raw[k]!=null && (!Array.isArray(raw[k]) || ids(raw[k]).length!==raw[k].length)) ||
-        (raw.saveId!=null && !uuid.test(raw.saveId))) throw Error();
-    return {start:raw.start||'',hidden:ids(raw.hidden),order:ids(raw.order),saved:true,revision,saveId:raw.saveId||null};
-  } catch { return {...empty,revision:null}; }
+    const raw=parseTabs(text);
+    if (used && raw.saveId) {
+      for (const id of raw.previousSaveIds || []) used.add(id);
+      used.add(raw.saveId);
+    }
+    return {start:raw.start||'',hidden:ids(raw.hidden),order:ids(raw.order),saved:true,revision,saveId:raw.saveId||null,
+      ...(Object.hasOwn(raw,'workTypes') && {workTypes:raw.workTypes})};
+  } catch (e) {
+    const reason=e.message==='unsafe'?'unsafe':e.code==='ERR_ENCODING_INVALID_ENCODED_DATA'?'encoding':
+      e instanceof SyntaxError || e.message==='invalid'?'invalid':'read';
+    return {...empty,revision:null,reason};
+  }
 }
 
 function save(root, body) {
@@ -48,7 +92,7 @@ function save(root, body) {
   const out = { start: body.start || '', hidden: ids(body.hidden), order: ids(body.order), savedAt: new Date().toISOString() };
   if (out.start && out.hidden.includes(out.start)) return [400, { error: '숨긴 탭을 처음 열리는 탭으로 고를 수 없습니다.' }];
 
-  if (!uuid.test(body.saveId)||typeof body.baseRevision!=='string'||Object.keys(body).some(k=>!['start','hidden','order','saveId','baseRevision'].includes(k)))
+  if ((Object.hasOwn(body,'workTypes') && !validWork(body.workTypes)) || typeof body.saveId!=='string' || !uuid.test(body.saveId)||typeof body.baseRevision!=='string'||Object.keys(body).some(k=>!['start','hidden','order','saveId','baseRevision','workTypes'].includes(k)))
     return [400,{error:'새로고침 후 다시 편집하세요.'}];
   const f=file(root), dir=path.dirname(f), lock=f+'.lock', tmp=f+'.'+process.pid+'.tmp';
   const conflict=()=>[409,{error:'다른 저장 또는 파일 오류가 있습니다. 최신 설정을 확인하세요.',tabs:load(root)}];
@@ -59,9 +103,18 @@ function save(root, body) {
     const folder=stamp(dir,true);
     fs.mkdirSync(lock,{mode:0o700});
     locked=true;
-    const current=load(root);
-    if (current.revision!==body.baseRevision || current.saveId===body.saveId) return conflict();
+    const used=new Set();
+    const current=readTabs(root,used);
+    if (current.revision!==body.baseRevision || used.has(body.saveId)) return conflict();
+    if (Object.hasOwn(body,'workTypes')) out.workTypes=body.workTypes;
+    else if (current.workTypes) out.workTypes=current.workTypes;
+    else if (!current.saved) out.workTypes=['general'];
+    if (body.workTypes) {
+      for (const k of ['start','hidden','order']) if (!Object.hasOwn(body,k)) out[k]=current[k];
+      if (out.start && out.hidden.includes(out.start)) return [400,{error:'숨긴 탭은 처음 열 수 없습니다.'}];
+    }
     out.saveId=body.saveId;
+    if (used.size) out.previousSaveIds=[...used];
     const fd=fs.openSync(tmp,'wx',0o600);
     created=true;
     const temp=stamp(tmp,false);
@@ -70,7 +123,8 @@ function save(root, body) {
     fs.renameSync(tmp,f);
     created=false;
     const tabs=load(root);
-    return tabs.saveId===out.saveId ? [200,{ok:true,tabs}] : conflict();
+    return tabs.saveId===out.saveId && ['workTypes','start','hidden','order'].every(k=>
+      JSON.stringify(tabs[k])===JSON.stringify(out[k])) ? [200,{ok:true,tabs}] : conflict();
   } catch { return conflict(); }
   finally {
     if (created) try { fs.unlinkSync(tmp); } catch {}
@@ -78,4 +132,4 @@ function save(root, body) {
   }
 }
 
-module.exports = { load, save, file };
+module.exports = { load, save, file, uniqueKeys, parseTabs };

@@ -17,7 +17,7 @@ const { readGit } = require('./run-child');
 // 서버를 켠 코드가 있는 폴더(이 파일의 위 폴더).
 const CODE_DIR = path.join(__dirname, '..');
 // require.cache를 쓰지 않을 때의 기본 목록. index.html은 요청마다 다시 읽고 collect.js는 호출마다 새로 실행하므로 넣지 않는다.
-const SERVER_FILES = ['workspace-session.js', 'workspaces.js', 'start.js', 'tab-settings.js', 'server.js', 'terminal-display.js', 'config.js', 'version.js', 'version-rule.js', 'run-child.js', 'update.js'].map(f => `platform/${f}`);
+const SERVER_FILES = ['workspace-session.js', 'workspaces.js', 'start.js', 'tab-settings.js', 'server.js', 'state-collector.js', 'decision-view.js', 'backup.js', 'workspace-queries.js', 'workspace-index.js', 'terminal-display.js', 'config.js', 'version.js', 'version-rule.js', 'run-child.js', 'update.js'].map(f => `platform/${f}`);
 // config.json에서 재시작 판정에 넣지 않는 키. 이 값은 서버가 10초마다 다시 읽는다(AP-66 계획 5절).
 // updateCheck, updateRemote(AP-94)는 update.js가 확인할 때마다 다시 읽는다. 바꿔도 재시작하지 않는다.
 const LIVE_CONFIG_KEYS = ['autoRestart', 'updateCheck', 'updateRemote'];

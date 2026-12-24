@@ -35,23 +35,28 @@ function allowed({method,route,query,body},local) {
     (local || get || !/^decisions\/[a-zA-Z0-9_-]+\/answer$/.test(route)))) return false;
   if(get ? body!==null : !body || typeof body!=='object' || Array.isArray(body)) return false;
   if(!query || typeof query!=='object' || Array.isArray(query)) return false;
+  if(route==='state' && get && Object.keys(query).length===2)
+    return (!local && ['home','cards'].includes(query.view) && typeof query.known==='string' && /^[a-zA-Z0-9_-]{43}$/.test(query.known)) ||
+      ['task','decision','doneLog'].includes(query.kind) && typeof query.q==='string' && query.q.length<=256;
+  if(route==='state' && get && Object.keys(query).length===1)
+    return (!local && query.view==='cards') || ['summary','home','version'].includes(query.view) || (typeof query.decision==='string' && /^D\d{3,}$/.test(query.decision));
   const spec={doc:'path',guide:'path',team:'project',guides:'project','sync/received':'path','sync/conflict':'id n','team/operation':'id',report:'date',metrics:'date',stars:'date',day:'date'};
   const fields=Object.keys(query);
   return (!fields.length || get && spec[route] && fields.length===spec[route].split(' ').length && fields.sort().join(' ')===spec[route]) &&
     Object.values(query).every(v=>typeof v==='string' && v.length<=1024) &&
-    (route!=='settings/tabs'||Object.keys(body).every(k=>['start','hidden','order','baseRevision','saveId'].includes(k)));
+    (route!=='settings/tabs'||Object.keys(body).every(k=>['start','hidden','order','baseRevision','saveId','workTypes'].includes(k)));
 }
-const first={method:'GET',route:'state',query:{},body:null};
+const first={method:'GET',route:'state',query:{view:'summary'},body:null};
 function project(route,{code,value},root) {
   if(code!==200) return {code,value:{error:'요청을 처리하지 못했습니다.',...(route==='settings/tabs' && {tabs:value.tabs})}};
   const fields={
-    state:'projects decisions generatedAt dependencies reviewDetails cardFacts homeCompleted completed doneDays doneLog unknownStates localProfile roleDefaults myPrs deploy integrations tabs leads queue lifecycle trustGaps restart screenChecks requests requestLog drafts collect sync alertBrief alertBoard sessions verifiedSessions',
+    state:'projects decisions generatedAt dependencies reviewDetails cardFacts homeCompleted completed doneDays doneLog unknownStates localProfile roleDefaults myPrs deploy integrations tabs leads queue lifecycle trustGaps restart screenChecks requests requestLog drafts collect sync alertBrief alertBoard sessions verifiedSessions checkedAt version historyRevision decision rows counts backend total',
     version:'running disk restart auto',load:'cpu localProfile',structure:'skills rules stages repos state',
     report:'date dates time rows completed excluded historyFailures eventCount digest answered pm work digestNote alerts pmOf sync',
     integrations:'saved firstRun features sources kinds',doc:'path text dir entries truncated size more mtime', 'settings/tabs':'ok tabs'
   };
   const out=fields[route]?Object.fromEntries(fields[route].split(' ').filter(k=>Object.hasOwn(value,k)).map(k=>[k,value[k]])):value;
-  if(route==='state') out.profileKind='company';
+  if(route==='state' && out.projects) out.profileKind='company';
   if(route==='report') out.sync=out.sync.map(({t,act,note,pushed,pulled,conflicts,ok})=>({t,act,note,pushed,pulled,conflicts,ok}));
   return {code,value:JSON.parse(JSON.stringify(out,(k,v)=>{
     if(['device','localRoot','credentials','cwd','stack','error','env','root'].includes(k)) return undefined;
@@ -176,7 +181,8 @@ function create(internal,send) {
   }
   function transition(s,b,ticket) {
     requireThat(keys(b,'ticket request next version target') && valid(b.request) && valid(b.next) &&
-      !s.used.has(b.next) && !s.used.has(b.request) && b.request!==b.next && b.target===ticket.input.id && b.version===ticket.version);
+      !s.used.has(b.next) && !s.used.has(b.request) && !s.saves.has(b.next) && !s.saves.has(b.request) &&
+       b.request!==b.next && b.target===ticket.input.id && b.version===ticket.version);
     const record={state:'pending',start:s.generation,until:Date.now()+120000};
     s.records.clear();
     s.records.set(b.request,record);
@@ -256,7 +262,7 @@ function create(internal,send) {
         requireThat(keys(b,'seed') && grant?.host===host && grant.until>Date.now(),403);
         seeds.delete(seed=b.seed);
         const doc=uid(),secret=uid(),recovery=uid(),run=uid();
-        const session={secret,recovery,run,host,generation:0,writes:0,used:new Set([secret]),records:new Map(),until:Date.now()+300000};
+        const session={secret,recovery,run,host,generation:0,writes:0,used:new Set([secret]),saves:new Map(),records:new Map(),until:Date.now()+300000};
         const menu=list(session,await registry.snapshotAsync());
         sessions.set(doc,session);
         return send(res,200,{doc,secret,recovery,run,generation:0,menu});
@@ -301,11 +307,27 @@ function create(internal,send) {
         let result;
         if(b.route==='settings/tabs' && valid(b.body.saveId)) {
           const {saveId}=b.body;
-          requireThat(!s.used.has(saveId) && s.receipt?.state!=='pending');
-          s.used.add(saveId);
+          const workspaces=s.saves.get(saveId) || new Set();
+          requireThat(!s.used.has(saveId) && !workspaces.has(s.row.id) && s.receipt?.state!=='pending');
+          workspaces.add(s.row.id);
+          s.saves.set(saveId,workspaces);
           receipt=s.receipt={run:s.run,saveId,state:'pending',until:Date.now()+120000};
         }
-        try { result=await (s.child?s.child.call(b):internal(b)); }
+        // Keep the original request and installation grant live through merge dispatch.
+        const currentUpdate=()=>{
+          auth();
+          const current=registry.snapshot();
+          present(s,current);
+          return writer===s && s.writes===1 && !s.uncertain && !s.child &&
+            s.row.id==='installation' && s.row.root===install && current.version===db.version &&
+            sessions.get(h['x-workspace'])===s && !req.aborted && !res.destroyed;
+        };
+        try { result=await (s.child?s.child.call(b):internal(b,async()=>{
+          const current=await registry.snapshotAsync();
+          auth();
+          present(s,current);
+          if(b.route==='update' && b.body?.action==='apply') return currentUpdate;
+        })); }
         catch(e) {
           if(writer) s.uncertain=true;
           if(receipt) receipt.state='unknown';
@@ -316,11 +338,12 @@ function create(internal,send) {
             [400,403,409].includes(result.code) ? 'rejected' : 'unknown';
         }
         auth();
-        try { present(s,await registry.snapshotAsync()); }
+        try { present(s,await registry.snapshotAsync()); auth(); }
         catch(e) {
           if(!receipt) throw e;
           return send(res,200,{state:receipt.state});
         }
+        result.validateRead?.();
         return send(res,200,result);
       }
       if(action==='preview') {

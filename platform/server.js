@@ -132,6 +132,7 @@ function readDir(dir, onError) {
 }
 
 // 결정 파일 읽기와 답 쓰기는 decision-answer.js에 있다(AP-68). 채팅 답 명령(answer-decision.js)도 같은 함수를 쓴다.
+const stateAPI = require('./state-collector');
 const decisionAnswer = require('./decision-answer');
 const { parseDecision } = decisionAnswer;
 
@@ -378,11 +379,10 @@ function standardsRequests() {
 // 작업 현황의 팀장 배지 (AP-40): 프로젝트마다 켠 역할과 지금 실행 중인 역할. Orca 상태는 기다리지 않고 마지막으로 읽은 값을 쓴다.
 // live가 null이면 Orca 상태를 모르는 것이다. 페이지는 배지를 꺼진 색으로 그리고 설명에 "모름"을 적는다.
 // 계산이 실패해도 /api/state 전체가 실패하지 않게 빈 값을 반환한다(개발 기준 1절 12번).
-function leadView(projects, registry) {
+function leadView(projects, registry, ow) {
   try {
-  orcaWorkers().catch(() => {}); // 캐시가 20초보다 오래됐으면 뒤에서 새로 읽게 한다.
   if (teamModule.blocked(ROOT)) return null;
-  const roles = leadRoles(registry), ow = orcaWorkerCache.data, out = {};
+  const roles = leadRoles(registry), out = {};
   for (const p of projects) {
     if (!(roles[p.name] || []).length) continue;
     const l = liveCtxs(p.tasks.flatMap(t => leadCtxs(t.lead).map(x => ({ ...x, task: t.id }))), ow);
@@ -413,8 +413,27 @@ function restartSnapshot(projects, decisions, ow, jobs, now) {
 }
 // 이 서버의 지금 상태로 판정한다. 계산이 실패해도 /api/state가 실패하지 않게 null을 돌려준다.
 function restartNow(s, ow) {
+  if (!(ow instanceof Map) || ow.queueIncomplete) return { safe: false, reasons: ['워커 상태 모름'] };
   try { return restartMod.restartSafety(restartSnapshot(s.projects, s.decisions, ow, serverJobs(), Date.now())); }
   catch { return null; }
+}
+
+// Orca를 기다리는 동안 바뀐 작업과 결정도 반영한다.
+async function manualSafety(fresh) {
+  const unknown = { safe: false, reasons: ['작업 상태 모름'] };
+  try {
+    const age = Date.now() - orcaWorkerCache.at;
+    const workers = fresh ? await freshOrcaWorkers(true)
+      : orcaWorkerCache.at > 0 && age >= 0 && age < 20000 && orcaWorkerCache.restartVerified === true ? orcaWorkerCache.data : null;
+    let incomplete = false;
+    const s = state(null, () => { incomplete = true; });
+    if (incomplete) return unknown;
+    const result = restartNow(s, workers);
+    if (!result?.safe) return result || unknown;
+    // The ledger can lag Orca. Require all dispatches to be idle, as in autoSnapshot.
+    const unfinished = [...workers.values()].filter(w => !w.done).length;
+    return unfinished ? { safe: false, reasons: [`워커 ${unfinished}명 실행 중`] } : result;
+  } catch { return unknown; }
 }
 
 // ---- 대기 순서 (AP-49, D165) ----
@@ -451,13 +470,13 @@ function queueInfo(tasks, queue, ow, asksOf) {
   return { live: wl === null ? null : wl.length, max: WORKER_LIMIT, waiting: can.length, order, asks };
 }
 // /api/state의 queue 값. 프로젝트 하나가 실패해도 나머지는 보인다. 실패한 프로젝트는 null이고 페이지는 그 프로젝트의 표시를 그리지 않는다.
-function queueView(projects, register) {
+function queueView(projects, register, cache=orcaWorkerCache) {
   const out = Object.create(null);
   for (const p of projects) {
     try { out[p.name] = { ...queueInfo(p.tasks, p.queue, null, queueAsks), max: p.name === 'mission-control' ? 5 : WORKER_LIMIT, live: null }; }
     catch { out[p.name] = null; }
   }
-  const cache = orcaWorkerCache, view = cache.occupancy;
+  const view = cache.occupancy;
   if (!view?.lookup) {
     // 일반 캐시는 장부의 워커 배정과 Orca 상태를 대조한다. 부분 조회는 빈 목록으로 보지 않는다.
     const workers = cache.data;
@@ -544,7 +563,14 @@ function ledgerFiles(name) {
 }
 const allTasks = p => p.tasks.concat(p.archived || []);
 
-function state(snapshot, failed) {
+// One immutable generation per process. Only cache parsed data, never authorization.
+const decisionStore = require('./decision-view').store(ROOT,ID_RE,parseDecision,
+  d=>UNANSWERED.includes(d.status) ? stateAPI.digest(d) : null);
+// These callers use only project assignments. Keep decision-dependent paths on state().
+function projectState(snapshot) {
+  return state(snapshot, undefined, false, {rows:[]});
+}
+function state(snapshot, failed, strict=false, generation) {
   const deps = failed && require("./dependencies");
   const terms = pmTerminals(snapshot?.registry);
   const pmState = pmStates(snapshot?.registry);
@@ -580,12 +606,12 @@ function state(snapshot, failed) {
     Object.defineProperty(p, 'archived', { value: archived.filter(t => !p.tasks.some(x => x.id === t.id)), enumerable: false });
     return p;
   }).filter(Boolean);
-  const readDecisions = (dir, archived) => readDir(dir).filter(f => ID_RE.test(f.slice(0, -3)) && f.endsWith('.md')).sort().map(f => {
+  const readDecisions = (dir, archived) => stateAPI.list(ROOT,dir,archived || !strict).filter(f => ID_RE.test(f.slice(0, -3)) && f.endsWith('.md')).sort().map(f => {
     const d = parseDecision(fs.readFileSync(path.join(ROOT, dir, f), 'utf8'));
     return d && { ...d, id: f.slice(0, -3), ...(archived ? { archived: true } : {}) };
   }).filter(Boolean);
-  const live = readDecisions('decisions', false);
-  const decisions = live.concat(readDecisions(path.join('decisions', 'archive'), true).filter(d => !live.some(x => x.id === d.id)))
+  const live = generation ? [] : readDecisions('decisions', false);
+  const decisions = generation?.rows ?? live.concat(readDecisions(path.join('decisions', 'archive'), true).filter(d => !live.some(x => x.id === d.id)))
     .sort((a, b) => a.id.localeCompare(b.id, 'en', { numeric: true }));
   for (const p of projects) for (const t of allTasks(p)) {
     if (t.status !== '끝남' || !/옮겼|옮김|이관/.test(t.next)) continue;
@@ -604,13 +630,13 @@ const STALE_DRAFT_MS = 30 * 60000;
 const staleDraft = (d, now) => d.status === 'draft' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(d.asked_at || '')
   && now - new Date(d.asked_at.replace(' ', 'T')).getTime() > STALE_DRAFT_MS;
 const TASK_RE = /^[A-Z]{1,6}-\d{1,4}$/;
-function taskProgress(t, decisions, project) {
+function taskProgress(t, decisions, project, runs=true, includePr=false) {
   const dir = path.join(ROOT, 'runs', t.id);
   const ok = TASK_RE.test(t.id);
-  const has = f => ok && fs.existsSync(path.join(dir, f));
+  const has = f => runs && ok && fs.existsSync(path.join(dir, f));
   let last = 0;
-  if (ok) {
-    try { for (const f of fs.readdirSync(dir)) { const m = fs.statSync(path.join(dir, f)).mtimeMs; if (m > last) last = m; } } catch { /* 실행 기록이 없다. */ }
+  if (runs && ok) {
+    try { for (const f of fs.readdirSync(dir)) { if (!includePr && /^(pr-request|skip-review|pr-review|team-share)\.md$/.test(f)) continue; const m = fs.statSync(path.join(dir, f)).mtimeMs; if (m > last) last = m; } } catch { /* 실행 기록이 없다. */ }
   }
   const mine = decisions.filter(d => d.task === t.id && d.project === project);
   // 결정 파일의 수정 시각은 정리 작업으로도 바뀌므로, 파일에 적힌 질문·답 시각을 쓴다.
@@ -622,9 +648,9 @@ function taskProgress(t, decisions, project) {
   const done = t.status === '끝남';
   const plans = mine.filter(d => decisionKind(d) === 'plan');
   const plan = plans.some(isAnswered);
-  const verify = has('verify.md'), review = has('review.md'), pr = has('summary.md');
+  const verify = has('verify.md'), review = has('review.md'), pr = includePr && has('summary.md');
   let names, raw;
-  if (plans.length || verify || review || pr) {
+  if (includePr && (plans.length || verify || review || pr)) {
     names = ['계획', '구현', '검증', '리뷰', 'PR', '머지'];
     raw = [plan, verify, verify, review, pr, done];
   } else {
@@ -905,6 +931,8 @@ async function prRequest(body) {
   const memo = String(body.memo || '').replace(/\s*[\r\n]+\s*/g, ' / ').trim();
   if (memo.length > 1000) return [400, { error: '덧붙이는 말은 1000자까지입니다.' }];
   if (action === 'comment' && !memo) return [400, { error: '의견을 적어 주세요.' }];
+  const current = guard('prRequest');
+  if (!current()) return denied;
   let s;
   try { fs.accessSync(path.join(ROOT, 'ledger', `${project}.md`)); s = state(); } catch { return [404, { error: '장부가 없습니다.' }]; }
   const t = ((s.projects.find(p => p.name === project) || {}).tasks || []).find(x => x.id === taskId);
@@ -914,14 +942,16 @@ async function prRequest(body) {
   if (action === 'merge' && r.mergeOpen) return [409, { error: `머지 결정 ${r.mergeOpen}이 이미 올라와 있습니다. 그 결정에 답해 주세요.` }];
   if (prRequests(taskId).some(x => !x.done && x.action === action && action !== 'comment')) return [409, { error: `${PR_ACTIONS[action].replace(/ 요청$/, '')} 요청이 이미 있습니다. PM이 처리하는 중입니다.` }];
   const dir = path.join(ROOT, 'runs', taskId);
+  if (!current()) return denied;
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, 'pr-request.md');
+  if (!current()) return denied;
   fs.appendFileSync(file, `- ${now()} ${action}: ${r.open.map(prLabel).join(', ')}${memo ? ` | memo: ${memo}` : ''}\n`, 'utf8');
   const terminal = pmTerminals()[project];
   let notify;
-  if (!NOTIFY) notify = { sent: false, reason: '알림이 꺼져 있습니다.' };
+  if (!NOTIFY || !current()) notify = { sent: false, reason: '알림이 꺼져 있습니다.' };
   else if (!terminal || lifecycle.pms[project] !== 'live') notify = { sent: false, reason: 'PM이 꺼져 있습니다. 자동 점검이 PM을 다시 시작하게 합니다.' };
-  else notify = await tell(terminal, `PR request for ${taskId}`, `PR request for ${taskId}. Read ${file} and follow the PR request rule in pm.md.`);
+  else notify = await tell(terminal, `PR request for ${taskId}`, `PR request for ${taskId}. Read ${file} and follow the PR request rule in pm.md.`, current);
   return [200, { ok: true, notify }];
 }
 
@@ -951,6 +981,8 @@ async function queueFirst(body) {
 async function skipReview(body) {
   const project = String(body.project || ''), taskId = String(body.task || '');
   if (!NAME_RE.test(project) || !TASK_RE.test(taskId)) return [400, { error: '프로젝트나 작업 번호 형식이 틀립니다.' }];
+  const current = guard('prRequest');
+  if (!current()) return denied;
   let s;
   try { fs.accessSync(path.join(ROOT, 'ledger', `${project}.md`)); s = state(); } catch { return [404, { error: '장부가 없습니다.' }]; }
   const t = ((s.projects.find(p => p.name === project) || {}).tasks || []).find(x => x.id === taskId);
@@ -960,14 +992,16 @@ async function skipReview(body) {
   if (r.mergeOpen) return [409, { error: `머지 결정 ${r.mergeOpen}이 이미 올라와 있습니다.` }];
   if (r.pending) return [409, { error: '이미 요청했습니다.' }];
   const dir = path.join(ROOT, 'runs', taskId);
+  if (!current()) return denied;
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, 'skip-review.md');
+  if (!current()) return denied;
   fs.appendFileSync(file, `- ${now()} 팀 리뷰 생략 (사용자 판단): ${r.open.map(prLabel).join(', ')}\n`, 'utf8');
   const terminal = pmTerminals()[project];
   let notify;
-  if (!NOTIFY) notify = { sent: false, reason: '알림이 꺼져 있습니다.' };
+  if (!NOTIFY || !current()) notify = { sent: false, reason: '알림이 꺼져 있습니다.' };
   else if (!terminal || lifecycle.pms[project] !== 'live') notify = { sent: false, reason: 'PM이 꺼져 있습니다. 자동 점검이 PM을 다시 시작하게 합니다.' };
-  else notify = await tell(terminal, `Skip team review for ${taskId}`, `Skip team review for ${taskId}. Read ${file} and follow the Skip team review rule in pm.md.`);
+  else notify = await tell(terminal, `Skip team review for ${taskId}`, `Skip team review for ${taskId}. Read ${file} and follow the Skip team review rule in pm.md.`, current);
   return [200, { ok: true, notify }];
 }
 
@@ -998,22 +1032,142 @@ function requests() {
       updatedAt: (() => { try { return fs.statSync(path.join(REQ_DIR, n)).mtime.toISOString(); } catch { return ''; } })() };
   });
 }
-async function newRequest(body) {
+async function newRequest(body,authorize) {
   const text = String(body.text || '').replace(/\r\n/g, '\n').trim();
   if (!text) return [400, { error: '지시가 비어 있습니다.' }];
   if (text.length > 4000) return [400, { error: '4000자를 넘습니다. 긴 내용은 문서로 두고 그 위치를 적어 주세요.' }];
-  fs.mkdirSync(REQ_DIR, { recursive: true });
+  const token=body.requestId;
+  if(token!==undefined && (typeof token!=='string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(token)))
+    return [400,{error:'지시 번호가 올바르지 않습니다.'}];
+  if(teamModule.blocked(ROOT)) return [409,{error:'팀 변경 중입니다.'}];
+  const current=pinRequestDirectory(true);
+  if(!current || !current()) return [409,{error:'지시 폴더를 확인하세요.'}];
   const d = new Date();
   const two = n => String(n).padStart(2, '0');
   const base = `R-${d.getFullYear()}${two(d.getMonth() + 1)}${two(d.getDate())}-${two(d.getHours())}${two(d.getMinutes())}${two(d.getSeconds())}`;
-  let id = base;
-  for (let i = 2; fs.existsSync(path.join(REQ_DIR, `${id}.md`)); i++) id = `${base}-${i}`;
-  const file = path.join(REQ_DIR, `${id}.md`);
+  // Keep the existing timestamp and numeric suffix grammar. The suffix survives sync and restore.
+  const suffix=token && '-'+BigInt('0x'+token.replaceAll('-','')).toString();
+  const duplicate=()=>suffix && fs.readdirSync(REQ_DIR).some(n=>n.endsWith(suffix+'.md') && REQ_ID.test(n.slice(0,-3)));
+  const replay=[409,{error:'이미 접수한 번호입니다. 알림 전달 여부는 확인할 수 없습니다. 지시 기록을 확인하세요.'}];
+  if(duplicate()) {
+    recoverPublications(current);
+    return replay;
+  }
+  let id = suffix ? base+suffix : base;
+  if(!token) for (let i = 2; fs.existsSync(path.join(REQ_DIR, id+'.md')); i++) id = base+'-'+i;
+  const file = path.join(REQ_DIR, id+'.md');
   const asked = `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
   // 본문에 `## `로 시작하는 줄이 있으면 절 구분이 깨지므로 앞에 공백을 둔다.
   const safe = text.split('\n').map(l => (/^(## |---\s*$)/.test(l) ? ' ' + l : l)).join('\n');
-  fs.writeFileSync(file, `---\nid: ${id}\nasked_at: ${asked}\nasked_by: human (page)\nstatus: new\n---\n\n## 지시\n${safe}\n\n## 처리\n`, { encoding: 'utf8', flag: 'wx' });
+  const identity=token ? 'request_id: '+token+'\n' : '';
+  const name=`.pending-${process.pid}-${require('node:crypto').randomBytes(16).toString('hex')}-${id}`;
+  const temp=path.join(REQ_DIR,name);
+  const record=`---\nid: ${id}\npublication: ${publicationHash(name)}\n${identity}asked_at: ${asked}\nasked_by: human (page)\nstatus: new\n---\n\n## 지시\n${safe}\n\n## 처리\n`;
+  const busy=[503,{error:'저장 완료를 확인할 수 없습니다. 지시 기록을 확인하세요.'}];
+  // Announce before checking contenders. A later writer must see either our
+  // intent or our completed record. Never steal or delete another intent.
+  const contenders=()=>!token ? [] : fs.readdirSync(REQ_DIR).filter(n=>{
+    if(n==='.request-'+token) return true;
+    const other=n!==name && n.endsWith(suffix) && pendingRequest(n);
+    return other && !writerExited(other[1]);
+  });
+  if(contenders().length) return duplicate()?replay:busy;
+  let owned;
+  try {
+    const {O_WRONLY,O_CREAT,O_EXCL,O_SYNC}=fs.constants;
+    if(!current()) return busy;
+    const fd=fs.openSync(temp,O_WRONLY|O_CREAT|O_EXCL|O_SYNC,0o600);
+    try {
+      owned=fs.fstatSync(fd,{bigint:true});
+      fs.writeFileSync(fd,record);
+    } finally { fs.closeSync(fd); }
+    if(!owned.isFile() || owned.nlink!==1n) return busy;
+    // Simultaneous announcements: the first name waits for others to withdraw.
+    // Priority alone never grants ownership. A stalled writer still blocks us.
+    let waits=0;
+    for(let others=contenders();others.length;others=contenders()){
+      if(others.some(n=>n<name || n.startsWith('.request-')) || waits++>=20)
+        return duplicate()?replay:busy;
+      await new Promise(resolve=>setTimeout(resolve,5));
+      if(!current()) return busy;
+    }
+    if(waits && authorize){
+      try { await authorize(); } catch { return [403,{error:'forbidden'}]; }
+    }
+    if(!current()) return busy;
+    if(duplicate()) return replay;
+    if(teamModule.blocked(ROOT)) return [409,{error:'팀 변경 중입니다.'}];
+    const staged=fs.lstatSync(temp,{bigint:true});
+    if(!staged.isFile() || staged.nlink!==1n || staged.dev!==owned.dev || staged.ino!==owned.ino ||
+       staged.size!==BigInt(Buffer.byteLength(record))) return busy;
+    // Publish only the complete, flushed inode. Never replace an existing request.
+    if(!current()) return busy;
+    fs.linkSync(temp,file);
+  } finally {
+    if(owned) unlinkPublication(temp,owned,current);
+  }
+  if(!current() || teamModule.blocked(ROOT) || fs.readFileSync(file,'utf8')!==record || !current())
+    return [409,{error:'저장 결과를 확인하세요.'}];
   return [200, { ok: true, id, notify: await tellRequest(id, file) }];
+}
+function pendingRequest(name) {
+  return /^\.pending-([1-9]\d{0,9})-[a-f0-9]{32}-(R-\d{8}-\d{6}(?:-\d+)?)$/.exec(name);
+}
+function writerExited(pid) {
+  try { process.kill(Number(pid),0); return false; }
+  catch(e) { return e.code==='ESRCH'; }
+}
+function publicationHash(name) {
+  return require('node:crypto').createHash('sha256').update(name).digest('hex');
+}
+// Pin both directories for one operation. Never adopt a new parent on resume.
+function pinRequestDirectory(create=false) {
+  const stat=p=>fs.lstatSync(p,{bigint:true});
+  const same=(p,original)=>{
+    const now=stat(p);
+    return now.isDirectory() && now.dev===original.dev && now.ino===original.ino;
+  };
+  try {
+    const root=stat(ROOT);
+    if(!root.isDirectory()) return;
+    const real=fs.realpathSync(ROOT);
+    if(create){
+      try { fs.mkdirSync(REQ_DIR); } catch(e) { if(e.code!=='EEXIST') throw e; }
+    }
+    const dir=stat(REQ_DIR);
+    if(!dir.isDirectory()) return;
+    return ()=>{
+      try {
+        return same(ROOT,root) && same(REQ_DIR,dir) && fs.realpathSync(ROOT)===real &&
+          fs.realpathSync(REQ_DIR)===path.join(real,path.basename(REQ_DIR));
+      } catch { return false; }
+    };
+  } catch(e) {
+    if(e.code!=='ENOENT' && e.code!=='ENOTDIR' && e.code!=='ELOOP') throw e;
+  }
+}
+function unlinkPublication(temp,owned,current) {
+  if(!current()) return;
+  const st=fs.lstatSync(temp,{bigint:true});
+  if(st.isFile() && st.dev===owned.dev && st.ino===owned.ino &&
+     (owned.nlink===1n || st.nlink===2n && st.ctimeNs===owned.ctimeNs) && current()) fs.unlinkSync(temp);
+}
+function recoverPublications(current=pinRequestDirectory()) {
+  // Only a dead local writer's exact published pair is recoverable. A lone
+  // partial file, unknown alias or ambiguous owner is never removed.
+  if(!current || !current()) return;
+  for(const name of fs.readdirSync(REQ_DIR)){
+    const match=pendingRequest(name);
+    if(!match || !writerExited(match[1])) continue;
+    const temp=path.join(REQ_DIR,name), file=path.join(REQ_DIR,match[2]+'.md');
+    try {
+      const a=fs.lstatSync(temp,{bigint:true}), b=fs.lstatSync(file,{bigint:true});
+      if(!a.isFile() || !b.isFile() || a.nlink!==2n || b.nlink!==2n ||
+         a.dev!==b.dev || a.ino!==b.ino || b.size>32768n) continue;
+      if(!fs.readFileSync(file,'utf8').startsWith(`---\nid: ${match[2]}\npublication: ${publicationHash(name)}\n`)) continue;
+      unlinkPublication(temp,b,current);
+    } catch(e) { if(e.code!=='ENOENT') throw e; }
+  }
 }
 async function tellRequest(id, file) {
   const orch = orchestratorTerminal();
@@ -1048,7 +1202,9 @@ async function approveDraft(body) {
   const at = `${n.getFullYear()}-${two(n.getMonth() + 1)}-${two(n.getDate())} ${two(n.getHours())}:${two(n.getMinutes())}`;
   const out = (d.text.slice(0, a) + `\n## 지시\n${safe}\n` + d.text.slice(b))
     .replace(/^status:\s*draft\s*$/m, `status: new\napproved_by: human (page)\napproved_at: ${at}`);
+  if(teamModule.blocked(ROOT) || draftFile(body.id)?.text!==d.text) return [409,{error:'초안을 다시 확인하세요.'}];
   fs.writeFileSync(d.file, out, 'utf8');
+  if(teamModule.blocked(ROOT) || fs.readFileSync(d.file,'utf8')!==out) return [409,{error:'승인 결과를 확인하세요.'}];
   return [200, { ok: true, id: body.id, notify: await tellRequest(body.id, d.file) }];
 }
 function dropDraft(body) {
@@ -1060,10 +1216,17 @@ function dropDraft(body) {
 // 수집 시각. 평일 이 시각에 수집 세션을 켠다. COLLECT_AT=off이면 버튼으로만 수집한다.
 const COLLECT_AT = (process.env.COLLECT_AT || '09:30,13:30,18:00').split(',').map(x => x.trim()).filter(x => /^\d{2}:\d{2}$/.test(x));
 let collectSlot = '';
-function collectState() {
+function collectState(forSafety = false) {
   let st = {};
-  try { st = JSON.parse(fs.readFileSync(path.join(REQ_DIR, 'collect-state.json'), 'utf8')); } catch { /* 아직 수집한 적이 없다 */ }
-  const running = !!st.running && Date.now() - new Date(st.startedAt || 0).getTime() < 30 * 60000;
+  try { st = JSON.parse(fs.readFileSync(path.join(REQ_DIR, 'collect-state.json'), 'utf8')); } catch (e) {
+    if (forSafety && e.code !== 'ENOENT') throw e;
+    st = { running: false };
+  }
+  const age = st.running ? Date.now() - new Date(st.startedAt || 0).getTime() : 0;
+  const running = !!st.running && age < 30 * 60000;
+  if (forSafety && (typeof st.running !== 'boolean' || (st.running && (!running || age < 0)))) {
+    throw Error('수집 상태 모름');
+  }
   return { lastAt: st.lastAt || null, lastCount: st.lastCount == null ? null : st.lastCount, running, times: COLLECT_AT, sources: collectSources(st) };
 }
 // 출처별 상태(AP-36): on(켜짐), off(꺼짐), auth(재연동 필요), error.
@@ -1092,12 +1255,13 @@ async function startCollect() {
   if (!NOTIFY) return { started: false, reason: '알림이 꺼져 있습니다.' };
   if (!integ.sourcesOn(ROOT).length) return { started: false, reason: '켜진 인박스 출처가 없습니다. 연동 설정에서 출처를 켜세요.' };
   collectStarting = true; // AP-135: 시작하는 동안 자동 재시작과 두 번째 시작을 막는다
+  const failed = { started: false, reason: '인박스 세션을 시작하지 못했습니다.' };
   let r;
   try { r = await runChild.start(process.execPath, [path.join(__dirname, 'collect.js'), 'start'], { timeout: 90000, env: process.env }).result; }
+  catch { return failed; }
   finally { collectStarting = false; }
   if (r.timedOut) return { started: false, reason: '인박스 세션이 90초 안에 시작되지 않았습니다. 이미 열렸을 수 있으니 Orca 탭을 확인하세요.' };
-  const out = `${r.out}${r.err}`.trim();
-  return r.ok ? { started: true } : { started: false, reason: out.split('\n')[0] || '인박스 세션을 시작하지 못했습니다.' };
+  return r.ok ? { started: true } : failed;
 }
 if (!LOCAL && COLLECT_AT.length) setInterval(() => {
   const n = new Date();
@@ -1164,28 +1328,35 @@ function markTodoSeen(s) {
   } catch (e) { console.error('할 일 시각 기록 실패:', e.message); }
 }
 
-function stateWithProgress(snapshot, display=false) {
+function stateWithProgress(snapshot, display=false, strict=false, generation) {
   const failures = [];
   const failed = (project, source, err) => {
     const denied = err.code === 'EACCES' || err.code === 'EPERM';
     failures.push({ project, source, ...(denied ? { denied: true } : {}) });
   };
-  const s = state(snapshot, display ? failed : undefined);
+  const s = state(snapshot, display ? failed : undefined, strict, generation);
+  const runs = fs.existsSync(path.join(ROOT,'runs'));
+  const byTask = new Map();
+  for (const d of s.decisions) {
+    if (!byTask.has(d.task)) byTask.set(d.task,[]);
+    byTask.get(d.task).push(d);
+  }
   // Never record disappearances from a partial ledger snapshot.
   if (!display && !failures.length) markTodoSeen(s);
+  const dev = access().features;
   s.projects.forEach(p => p.tasks.forEach(t => {
-    t.progress = taskProgress(t, s.decisions, p.name);
+    t.progress = taskProgress(t, byTask.get(t.id)||[], p.name, runs, dev.prRequest);
     if (t.todos.length) {
       const done = doneTexts(t.id);
       t.todos.forEach(x => { x.done = done.has(x.text); });
       t.todoFile = readRun(t.id, 'user-todo.md', 8000);
       t.todoAsk = todoAsks(t.id).slice(-4);
     }
-    if (t.prs.length) { const r = reviewState(t, s.decisions); t.review = { skipAsked: r.pending, mergeOpen: r.mergeOpen }; t.prReq = prRequests(t.id).slice(-4); t.prReview = readRun(t.id, 'pr-review.md', 12000); t.teamShare = readRun(t.id, 'team-share.md', 8000); }
-    t.prStates = !featureOn('prWatch') ? [] : t.prs.map(u => ({ url: u, label: prLabel(u), ...(prCache.get(u) || { state: '', review: '' }) }));
+    if (dev.prRequest && t.prs.length) { const r = reviewState(t, s.decisions); t.review = { skipAsked: r.pending, mergeOpen: r.mergeOpen }; t.prReq = prRequests(t.id).slice(-4); t.prReview = readRun(t.id, 'pr-review.md', 12000); t.teamShare = readRun(t.id, 'team-share.md', 8000); }
+    t.prStates = !dev.prWatch ? [] : t.prs.map(u => ({ url: u, label: prLabel(u), ...(prCache.get(u) || { state: '', review: '' }) }));
   }));
   if (display) reconcileRows(s);
-  const history = doneWindow(s);
+  const history = doneWindow(s, byTask, dev.prRequest);
   for (const p of s.projects) p.tasks = p.tasks.filter(t => !t.transfer);
   if (display) {
     // Project only the visible active ledger rows. Never expose archive metadata or raw review details.
@@ -1213,7 +1384,7 @@ function stateWithProgress(snapshot, display=false) {
     const { at, failures: outcomes, nodes } = view.dependencies;
     s.dependencies = { at, failures: outcomes, nodes };
     s.reviewDetails = view.reviewDetails;
-    s.cardFacts = cardFacts(s,history,registry);
+    s.cardFacts = cardFacts(s,history,registry,runs);
     // 그래프의 전체 완료 수는 유지하고, 홈에서는 등록된 프로젝트의 카드 누락만 검사한다.
     s.homeCompleted = outcomes.length ? null : completedCount(s.projects.filter(p => registry.get(p.name) === 1));
     if (outcomes.some(f => f.source !== 'registry')) s.completed = null;
@@ -1223,6 +1394,7 @@ function stateWithProgress(snapshot, display=false) {
 
 // ---- 끝난 작업의 끝난 날 (AP-31): 작업 현황 그림에는 최근 DONE_DAYS일 안에 끝난 작업만 그린다 ----
 const DONE_DAYS = 7;
+const taskOrder = new Intl.Collator('en',{numeric:true});
 // Read projections only. Never choose a winner by file order for conflicting states.
 function reconcileRows(s) {
   s.unknownStates = 0;
@@ -1257,14 +1429,14 @@ function reconcileRows(s) {
 function completedCount(projects) {
   return projects.reduce((sum, p) => sum + allTasks(p).filter(t => t.status === '끝남' && !t.transfer).length, 0);
 }
-function taskHistory(s) {
+function taskHistory(s,byTask) {
   const log = taskState.history(REPORTS);
   for (const p of s.projects) for (const t of allTasks(p)) {
     if (t.dateConflict && t.status === '끝남') {
       t.dateIssue = '중복 항목의 완료일 불일치';
       log.excluded.push({ project: p.name, id: t.id, title: t.title, reason: t.dateIssue });
     } else log.reconcile(p.name, t);
-    Object.assign(t, taskState.owners(t, p.name, s.decisions));
+    Object.assign(t, taskState.owners(t, p.name, byTask ? byTask.get(t.id)||[] : s.decisions));
     const active = workerCtxs(t.worker).filter(w => !w.ended);
     const workers = orcaWorkerCache.data;
     if (t.status !== '끝남' && ((active.length && (!workers || Date.now() - orcaWorkerCache.at > 40000 ||
@@ -1276,8 +1448,8 @@ function taskHistory(s) {
   s.completed = completedCount(s.projects);
   return log;
 }
-function doneWindow(s) {
-  const log = taskHistory(s);
+function doneWindow(s,byTask,includePr=false) {
+  const log = taskHistory(s,byTask);
   s.historyFailures = log.failures;
   const t0 = Date.parse(taskState.day());
   const ago = day => (t0 - Date.parse(day)) / 86400000;
@@ -1289,11 +1461,11 @@ function doneWindow(s) {
     body.forEach(t => { t.doneOld = !!(t.doneDay && !recent(t)); }); // 그림은 doneOld인 작업을 빼고 그린다.
     // 보관 파일로 옮긴 작업(AP-25가 읽은 p.archived)도 최근에 끝났으면 그림에 그린다. 보관 기준이 DONE_DAYS보다 짧아도 7일을 채운다.
     const arch = (p.archived || []).filter(t => t.status === '끝남' && !t.transfer);
-    p.doneArchived = arch.filter(recent).map(t => ({ ...t, archived: true, progress: taskProgress(t, s.decisions, p.name), prStates: [] }));
+    p.doneArchived = arch.filter(recent).map(t => ({ ...t, archived: true, progress: taskProgress(t, s.decisions, p.name, true, includePr), prStates: [] }));
     body.filter(t => t.doneDay && !recent(t)).concat(arch.filter(t => !recent(t)))
       .forEach(t => s.doneLog.push({ project: p.name, id: t.id, title: t.title, day: t.doneDay, from: t.doneFrom, archived: arch.includes(t) }));
   });
-  s.doneLog.sort((a, b) => (b.day || '').localeCompare(a.day || '') || a.id.localeCompare(b.id, 'en', { numeric: true }));
+  s.doneLog.sort((a, b) => (b.day || '').localeCompare(a.day || '') || taskOrder.compare(a.id,b.id));
   return log;
 }
 
@@ -1522,7 +1694,7 @@ function cardResult(text) {
   return out;
 }
 
-function cardFacts(s, history, registry) {
+function cardFacts(s, history, registry, runs=true) {
   if (s.dependencies.failures.length || history.failures.length) return [];
   const groups = new Map(), owners = new Map(), facts = [];
   for (const e of history.changes) {
@@ -1543,7 +1715,7 @@ function cardFacts(s, history, registry) {
       const until = done ? at(end) : Date.parse(s.generatedAt);
       if (until>=at(end)) item.elapsed=until-at(rows[0]);
     }
-    if (done && TASK_RE.test(t.id) && owners.get(t.id)===1) {
+    if (runs && done && TASK_RE.test(t.id) && owners.get(t.id)===1 && fs.existsSync(path.join(ROOT,'runs',t.id,'report.md'))) {
       try {
         const {text} = guides.snapshot(ROOT,'runs/'+t.id+'/report.md');
         if (text!=null) item.result=cardResult(text);
@@ -1580,16 +1752,21 @@ function orca(args, ms = 20000) {
   });
 }
 
-async function tell(terminal, subject, text) {
+async function tell(terminal, subject, text, current = () => true) {
+  const stopped = {sent:false,reason:'설정 변경으로 알림을 중단했습니다.'};
+  if (!current()) return stopped;
+  const message = () => typeof text==='function' ? text() : text;
   if (SELF) {
     const r = await orca(['orchestration', 'send', '--to', terminal, '--from', SELF, '--type', 'question',
-      '--subject', subject, '--body', text, '--json']);
+      '--subject', subject, '--body', message(), '--json']);
     if (r.ok && /"ok":\s*true/.test(r.out)) return { sent: true, via: 'mail' };
   }
   // 터미널 입력은 사용자가 쓰던 글과 섞일 수 있으므로, 입력 중인 글이 있으면 보내지 않는다.
+  if (!current()) return stopped;
   const scr = await orca(['terminal', 'read', '--terminal', terminal, '--screen', '--limit', '3']);
   if (/^draft:/m.test(scr.out)) return { sent: false, reason: '상대 터미널에 입력 중인 글이 있어 보내지 않았습니다.' };
-  const r = await orca(['terminal', 'send', '--terminal', terminal, '--text', text, '--enter', '--json']);
+  if (!current()) return stopped;
+  const r = await orca(['terminal', 'send', '--terminal', terminal, '--text', message(), '--enter', '--json']);
   if (r.ok && /"ok":\s*true/.test(r.out)) return { sent: true, via: 'terminal' };
   return { sent: false, reason: r.reason || 'Orca가 전송을 거부했습니다. 상대 터미널이 닫혔을 수 있습니다.' };
 }
@@ -1608,11 +1785,19 @@ async function notifyPm(terminal, id, kind) {
 
 async function answer(id, body) {
   if (!ID_RE.test(id)) return [400, { error: '결정 번호 형식이 틀립니다.' }];
-  const file = path.join(ROOT, 'decisions', `${id}.md`);
+  let file;
+  try {file=guides.safe(ROOT,'decisions/'+id+'.md');} catch{return [409,{error:'결정 경로를 확인하세요.'}];}
   let text;
   try { text = fs.readFileSync(file, 'utf8'); } catch { return [404, { error: '결정 파일이 없습니다.' }]; }
+  const current=()=>{
+    try { return !teamModule.blocked(ROOT) && guides.safe(ROOT,'decisions/'+id+'.md')===file &&
+      fs.readFileSync(file,'utf8')===text; }
+    catch { return false; }
+  };
   const d = parseDecision(text);
   if (!d) return [422, { error: '결정 파일 형식을 읽지 못했습니다.' }];
+  if (teamModule.blocked(ROOT) || (body.expected!==undefined && body.expected!==stateAPI.digest(d)))
+    return [409,{error:'결정 내용이 바뀌었습니다. 다시 확인해 주세요.'}];
   if (d.status !== 'open' && d.status !== 'question') return [409, { error: decisionAnswer.refusal(d) }];
   // AP-69: question 상태에서는 PM이 질문에 답하고 선택지를 고치는 중이다. 답은 PM이 open으로 돌려놓은 뒤에 받는다. 추가 질문은 받는다.
   if (body.kind !== 'question' && d.status === 'question') return [409, { error: decisionAnswer.refusal(d) }];
@@ -1629,11 +1814,11 @@ async function answer(id, body) {
 
   if (body.kind === 'question') {
     // 질문은 답이 아니다. `## 대화`에 한 줄을 더하고 상태를 question으로 둔다. 쓰기는 decision-answer.js가 한다(AP-70).
-    const q = decisionAnswer.writeQuestion(file, { memo: body.memo, now: now() });
+    const q = decisionAnswer.writeQuestion(file, { current, memo: body.memo, now: now() });
     if (!q.ok) return [q.code, { error: q.error }];
     return [200, { ok: true, kind: 'question', notify: await notifyPm(pmTerminals()[d.project], id, 'question') }];
   }
-  const r = decisionAnswer.write(file, { choice: body.choice, memo: body.memo, via: 'page', now: now() });
+  const r = decisionAnswer.write(file, { current, choice: body.choice, memo: body.memo, via: 'page', now: now() });
   if (!r.ok) return [r.code, { error: r.error }];
   pageAnswers.add({ id, choice: r.choice });
 
@@ -1655,20 +1840,45 @@ const pageAnswers = decisionAnswer.createBatcher({
 
 // ---- PR 상태: 장부에 적힌 PR을 gh로 읽기만 한다. 머지하거나 댓글을 쓰지 않는다 ----
 // 연동 설정(AP-37): 코드 저장소가 "없음"이면 아래 PR·배포 기능이 gh를 한 번도 부르지 않는다. gh 호출은 integrations/github.js에 있다.
-const featureOn = f => !LOCAL && integ.on(ROOT, f);
-const codeHost = () => integ.connector(ROOT, 'code');
-const deploy = require('./deploy')({ GH: require('./integrations/github').GH, ROOT, enabled: () => featureOn('deploy') }); // AP-33: 머지된 PR의 개발·운영 배포 여부
+// Only a current, per-root generation can publish data or dispatch work.
+let active, deploy;
+const denied = [409,{error:'현재 업무와 연동 설정에서는 개발 기능을 사용할 수 없습니다.'}];
+function access() {
+  const next = integ.capabilities(ROOT,LOCAL);
+  if (active && next.version === active.version) return active;
+  active = next;
+  prCache.clear();
+  myPr = emptyPr();
+  deploy = null;
+  if (pendingDev.size) {
+    lifecycle.pending = lifecycle.pending.filter(line=>!pendingDev.has(line));
+    pendingDev = new Set();
+    lastSweepKey = '';
+  }
+  return active;
+}
+function guard(feature) {
+  const start = access();
+  return () => start.features[feature]===true && access()===start;
+}
+function deployment() {
+  const current = guard('deploy');
+  if (!current()) return null;
+  return deploy ||= require('./deploy')({ GH:active.host.GH, ROOT, enabled:current, version:active.version });
+}
 const PR_TTL = 20 * 60000;   // 열려 있는 PR을 다시 조회하는 간격
 const prCache = new Map();   // 주소 → { state, review, at }. MERGED와 CLOSED는 다시 조회하지 않는다.
-let prBusy = false;
+const watching = new Set();
 const prFinal = c => !!c && (c.state === 'MERGED' || c.state === 'CLOSED');
 const prLabel = url => { const m = url.match(/github\.com\/[^/]+\/([^/]+)\/pull\/(\d+)/); return m ? `${m[1]}#${m[2]}` : url; };
 const WATCHED = ['외부 대기', '진행 중'];
 
 async function checkPrs() {
-  const host = featureOn('prWatch') && codeHost();
-  if (prBusy || !host) return;
-  prBusy = true;
+  const current = guard('prWatch');
+  const host = current() && active.host;
+  const cycle = active;
+  if (!host || watching.has(cycle)) return;
+  watching.add(cycle);
   try {
     const urls = new Set();
     state().projects.forEach(p => p.tasks.filter(t => WATCHED.includes(t.status)).forEach(t => t.prs.forEach(u => urls.add(u))));
@@ -1676,11 +1886,12 @@ async function checkPrs() {
     for (const url of urls) {
       const c = prCache.get(url);
       if (prFinal(c) || (c && Date.now() - c.at < PR_TTL)) continue;
-      if (++calls > 40 || !featureOn('prWatch')) break; // 한 번에 조회하는 수를 제한한다. 실행 중에 연동을 끄면 바로 멈춘다(AP-37).
+      if (++calls > 40 || !current()) break; // 한 번에 조회하는 수를 제한한다. 실행 중에 연동을 끄면 바로 멈춘다(AP-37).
       const r = await host.prState(url);
+      if (!current()) return;
       prCache.set(url, { state: 'UNKNOWN', review: '', title: '', base: '', head: '', ...(r || {}), at: Date.now() });
     }
-  } finally { prBusy = false; }
+  } finally { watching.delete(cycle); }
 }
 
 // ---- 내가 만든 열린 PR (AP-14): gh 계정이 작성자인 열린 PR을 gh로 읽기만 한다 ----
@@ -1688,18 +1899,22 @@ async function checkPrs() {
 // 캐시가 MYPR_TTL보다 오래됐으면 백그라운드로 다시 읽는다. 그래서 gh 호출은 자동 점검 주기보다 잦지 않다.
 const MYPR_TTL = Number(process.env.MYPR_TTL_MS || SWEEP_MS || 300000);
 const MYPR_MAX = 300; // 한 번에 읽는 최대 건수. 넘으면 잘렸다고 표시한다.
-const myPr = { at: 0, fetchedAt: null, login: '', items: [], total: 0, truncated: false, error: '', busy: false, calls: 0 };
+const emptyPr = () => ({ at: 0, fetchedAt: null, login: '', items: [], total: 0, truncated: false, error: '', busy: false, calls: 0 });
+let myPr = emptyPr();
 async function refreshMyPrs() {
-  const host = featureOn('myPrs') && codeHost();
+  const current = guard('myPrs');
+  const host = current() && active.host;
+  const cycle = myPr;
   if (myPr.busy || !host) return;
   myPr.busy = true;
   myPr.at = Date.now(); // 실패해도 TTL 동안은 다시 부르지 않는다.
   try {
-    const r = await host.myOpenPrs(MYPR_MAX);
+    const r = await host.myOpenPrs(MYPR_MAX,current);
+    if (!current()) return;
     myPr.calls += r.calls || 0;
     if (r.error) { myPr.error = r.error; return; }
     Object.assign(myPr, { items: r.items, total: r.total, login: r.login, truncated: r.truncated, error: '', fetchedAt: new Date().toISOString() });
-  } finally { myPr.busy = false; }
+  } finally { cycle.busy = false; }
 }
 
 // projects.md "다루는 범위" 칸의 백틱 토큰에서 저장소 이름을 뽑는다. `D:\workspace\www\x`는 x, 경로가 아닌 토큰은 그대로 쓴다.
@@ -1746,7 +1961,7 @@ function ledgerPrIndex(projects) {
 // ("고객사 저장소의 인프라 PR"처럼 범위가 문장으로만 적힌 프로젝트가 있어서다). 둘 다 아니면 "기타"로 모은다.
 // 갱신은 이 읽기 경로에서 시작한다(기다리지 않는다). 자동 점검을 끈 시험 서버(SWEEP_MS=0)에서도 읽게 하려는 것이다.
 function myPrsView(projects, registry) {
-  if (!featureOn('myPrs')) return { off: true, fetchedAt: null, login: '', total: 0, truncated: false, error: '', loading: false, ttlMin: 0, calls: myPr.calls, items: [] };
+  if (!access().features.myPrs) return { off: true, fetchedAt: null, login: '', total: 0, truncated: false, error: '', loading: false, ttlMin: 0, calls: myPr.calls, items: [] };
   if (myPr.at === 0 || Date.now() - myPr.at >= MYPR_TTL) refreshMyPrs().catch(() => {});
   const scope = scopeRepos(registry);
   const idx = ledgerPrIndex(projects);
@@ -1762,7 +1977,8 @@ function myPrsView(projects, registry) {
 // `저장소#번호`에는 소유자가 없으므로 장부의 GitHub 주소에서 같은 저장소의 소유자를 쓴다. 없으면 config.json의 githubOwner,
 // 그것도 없으면 장부에서 가장 흔한 소유자를 쓴다. 셋 다 없으면 그 PR은 배포 확인에서 뺀다(AP-92: 코드에 조직 이름을 두지 않는다).
 function deployView(projects) {
-  if (!featureOn('deploy')) return null; // AP-37: 코드 저장소가 "없음"이면 배포 확인(gh)을 하지 않는다.
+  const deploy = deployment();
+  if (!deploy) return null; // AP-37: 코드 저장소가 "없음"이면 배포 확인(gh)을 하지 않는다.
   const owners = {}, count = {};
   for (const p of projects) for (const t of allTasks(p)) for (const u of t.prs || []) {
     const m = u.match(/github\.com\/([^/]+)\/([^/]+)\/pull\//);
@@ -1782,6 +1998,7 @@ function deployView(projects) {
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,40}$/;
 const lifecycle = { checkedAt: null, orchestrator: 'unknown', pms: {}, pending: [], sentAt: null, note: '', stall: null }; // stall: 멈춘 작업 감지 결과 요약 { count, cos } (AP-78)
 let lastSweepKey = '';
+let pendingDev = new Set();
 const tabTitles = new Map(); // 터미널 → 서버가 붙인 탭 이름
 // 기다리는 날짜가 지났다고 PM에 알린 외부 대기 줄: 프로젝트, 작업 id, 기다리는 대상 줄. 줄이 바뀌면 다시 알린다(AP-59).
 const dueSent = new Set();
@@ -1825,6 +2042,10 @@ async function sweep() {
   const ow = await freshOrcaWorkers();
   if (teamModule.blocked(ROOT) || !registeredProjects(routingRegistry).size) return;
   const stdReqs = standardsRequests();
+  const start = access();
+  const featureOn = name => start.features[name] === true;
+  const devItems = new Set();
+  const addDev = line => { devItems.add(line); items.push(line); };
   for (const p of s.projects) {
     if (!NAME_RE.test(p.name)) continue;
     const mine = s.decisions.filter(d => d.project === p.name);
@@ -1849,24 +2070,28 @@ async function sweep() {
     const userAsk = p.tasks.filter(t => t.status !== '끝남' && todoAsks(t.id).some(x => !x.answer));
     // 사용자가 할 수 있음 카드의 먼저 하기를 눌렀고 PM이 아직 처리하지 않았다 (AP-49).
     const queueAsk = p.tasks.filter(t => t.status !== '끝남' && queueAsks(t.id) > 0);
-    const work = has('할 수 있음') || has('진행 중') || stdReqs.some(r => r.project === p.name && r.status === 'new') || answered || due || retro.length > 0 || prDone.length > 0 || userDone.length > 0 || skips.length > 0 || prAsk.length > 0 || userAsk.length > 0 || queueAsk.length > 0;
+    const common = has('할 수 있음') || has('진행 중') || stdReqs.some(r => r.project === p.name && r.status === 'new') || answered || due || retro.length > 0 || userDone.length > 0 || userAsk.length > 0 || queueAsk.length > 0;
+    const work = common || prDone.length || skips.length || prAsk.length;
     const pm = !terms[p.name] ? 'none' : live.has(terms[p.name]) ? 'live' : 'dead';
     lifecycle.pms[p.name] = pm;
     const busy = pmBusy(p.tasks, ow);
     const stdAsk = stdReqs.filter(r => r.project === p.name && r.status === 'new');
-    if (pm !== 'live' && work) items.push(`start PM for ${p.name}`);
+    if (pm !== 'live' && work) {
+      const line = `start PM for ${p.name}`;
+      if (common) items.push(line); else addDev(line);
+    }
     else if (pm === 'live' && !work && !open && !busy) items.push(`close PM for ${p.name}`);
     else if (pm === 'live' && dueKeys.some(k => !dueSent.has(k))) { items.push(`tell PM ${p.name} a waiting date has come`); dueAsk.push(...dueKeys); }
     retro.forEach(id => items.push(`retro due for ${id} (${p.name})`));
     userDone.forEach(t => items.push(`user done for ${t.id} (${p.name})`));
-    skips.forEach(t => items.push(`skip team review for ${t.id} (${p.name})`));
-    prAsk.forEach(t => items.push(`pr request for ${t.id} (${p.name})`));
+    skips.forEach(t => addDev(`skip team review for ${t.id} (${p.name})`));
+    prAsk.forEach(t => addDev(`pr request for ${t.id} (${p.name})`));
     userAsk.forEach(t => items.push(`user question for ${t.id} (${p.name})`));
     queueAsk.forEach(t => items.push(`queue request for ${t.id} (${p.name})`));
     stdAsk.forEach(r => items.push(`standards request ${r.id} (${p.name})`));
     mine.filter(d => staleDraft(d, Date.now())).forEach(d => items.push(`stale draft ${d.id} (${p.name})`));
     mine.filter(d => decisionAnswer.staleQuestion(d, Date.now())).forEach(d => items.push(`stale question ${d.id} (${p.name})`)); // AP-70
-    prDone.forEach(t => items.push(`PRs closed for ${t.id} (${p.name}): ${t.prs.map(u => `${prLabel(u)} ${prCache.get(u).state.toLowerCase()}`).join(', ')}`));
+    prDone.forEach(t => addDev(`PRs closed for ${t.id} (${p.name}): ${t.prs.map(u => `${prLabel(u)} ${prCache.get(u).state.toLowerCase()}`).join(', ')}`));
   }
   // 멈춘 작업 감지 (AP-78, D293). 실패해도 다른 점검 항목은 그대로 보낸다.
   let stallAsk = [];
@@ -1876,7 +2101,7 @@ async function sweep() {
   // 전달하지 못했거나 3분 넘게 처리되지 않은 지시는 처리될 때까지 다시 알린다.
   requests().filter(r => r.status === 'new' && Date.now() - new Date(r.at.replace(' ', 'T')).getTime() > 180000).forEach(r => items.push(`human request ${r.id}`));
   for (const k of dueSent) if (!dueNow.has(k)) dueSent.delete(k); // 바뀌거나 사라진 줄은 잊는다.
-  lifecycle.pending = items;
+
   const orch = orchestratorTerminal();
   lifecycle.orchestrator = !orch ? 'none' : live.has(orch) ? 'live' : 'dead';
   // Orca 탭 이름을 역할로 바꿔 둔다. 세션이 스스로 붙인 이름은 서로 비슷해서 구분하기 어렵다.
@@ -1890,11 +2115,20 @@ async function sweep() {
     if (r.ok) tabTitles.set(h, title);
   }
   lifecycle.note = '';
-  const key = items.join('; ');
-  if (!key) { lastSweepKey = ''; return; }
-  if (key === lastSweepKey || !NOTIFY || shutdown.running) return;
+  let key;
+  function publish() {
+    const valid = access()===start;
+    pendingDev = valid ? devItems : new Set();
+    lifecycle.pending = valid ? items : items.filter(item=>!devItems.has(item));
+    key = lifecycle.pending.join('; ');
+    if (!key) lastSweepKey = '';
+    return !!key && key!==lastSweepKey && NOTIFY && !shutdown.running;
+  }
+  if (!publish()) return;
   if (lifecycle.orchestrator !== 'live') { lifecycle.note = 'CoS가 꺼져 있어 전달하지 못했습니다.'; return; }
-  const sent = await tell(orch, 'Lifecycle sweep', `Lifecycle sweep: ${key}. Verify against the files and apply your lifecycle rules.`);
+  const sent = await tell(orch, 'Lifecycle sweep', () => `Lifecycle sweep: ${key}. Verify against the files and apply your lifecycle rules.`, publish);
+  const delivered = key;
+  if (!publish() || key!==delivered) return;
   if (sent.sent) { lastSweepKey = key; lifecycle.sentAt = new Date().toISOString(); dueAsk.forEach(k => dueSent.add(k)); stallAsk.forEach(f => stallNotices.mark('cos', f)); checkoutAsk.forEach(w => checkoutNotices.mark('cos', w)); } else lifecycle.note = `CoS에 전달하지 못했습니다. ${sent.reason}`;
 }
 
@@ -2812,7 +3046,7 @@ const shutdown = { running: false, since: 0, date: null, pms: [], orchestratorAs
 const NOTES = path.join(ROOT, 'harness', 'orchestrator-notes.md');
 function shutdownStatus() {
   const inProgress = [];
-  state().projects.forEach(p => p.tasks.filter(t => t.status === '진행 중').forEach(t => inProgress.push({ project: p.name, id: t.id, title: t.title })));
+  projectState().projects.forEach(p => p.tasks.filter(t => t.status === '진행 중').forEach(t => inProgress.push({ project: p.name, id: t.id, title: t.title })));
   return {
     running: shutdown.running, done: shutdown.done, date: shutdown.date, note: shutdown.note,
     pms: shutdown.pms.map(name => ({ project: name, done: freshFile(pmReportFile(shutdown.date, name), shutdown.since) })),
@@ -2895,6 +3129,7 @@ function workerCtxs(field) {
 const WORKER_DONE = new Set(['succeeded', 'failed', 'cancelled', 'canceled', 'abandoned', 'stopped']);
 // 응답을 Orca 호출에 묶지 않는다. 처음 한 번만 기다리고, 그 뒤에는 마지막 값을 돌려주며 20초가 지나면 뒤에서 새로 받는다.
 let orcaWorkerCache = { at: 0, data: null, busy: null };
+let freshWorkerGeneration = 0;
 async function orcaWorkers() {
   const stale = Date.now() - orcaWorkerCache.at >= 20000;
   if (stale && !orcaWorkerCache.busy) orcaWorkerCache.busy = readOrcaWorkers().then(data => { orcaWorkerCache = { at: Date.now(), data, busy: null }; }, () => { orcaWorkerCache.busy = null; });
@@ -2903,13 +3138,17 @@ async function orcaWorkers() {
 }
 // 캐시를 기다리지 않고 지금 읽는다. 읽으면 캐시도 바꾼다. 모두 실패하면 null(모름)이다 (AP-40, sweep의 PM 종료 판정).
 async function freshOrcaWorkers(strict = false) {
+  // 새 조회가 시작되면 이전 판정을 보류한다. 일반 조회는 재시작 근거가 될 수 없다.
+  const generation = ++freshWorkerGeneration;
+  orcaWorkerCache.restartVerified = false;
   const data = await readOrcaWorkers({ strict }).catch(() => null);
-  if (data) orcaWorkerCache = { at: Date.now(), data, busy: null };
+  if (generation !== freshWorkerGeneration) return strict ? null : data;
+  if (data) orcaWorkerCache = { at: Date.now(), data, busy: null, restartVerified: strict === true && !data.queueIncomplete };
   return data;
 }
-async function readOrcaWorkers({ verifyTerminals = false, strict = false } = {}) {
+async function readOrcaWorkers({ verifyTerminals = false, strict = false, allowed = () => true } = {}) {
   const states = ['active', 'reclaimable', 'retained', 'release_pending', 'release_unknown'];
-  const rs = await Promise.all(states.map(st => orca(['orchestration', 'worker-list', '--terminal-state', st, '--limit', '100', '--json'], 15000)));
+  const rs = await Promise.all(states.map(st => allowed() && orca(['orchestration', 'worker-list', '--terminal-state', st, '--limit', '100', '--json'], 15000)));
   // dispatchId는 워커 명령줄의 ctx_... 값과 같다(brief --dispatch ctx_...). 일부 상태만 읽지 못하면 읽은 것만 쓰고, 모두 실패하면 null(모름)이다.
   const map = new Map();
   let okCount = 0;
@@ -2985,9 +3224,16 @@ function cpuTotals() {
 
 // 동시에 들어온 요청은 진행 중인 측정 하나를 같이 기다린다. 프로세스 목록과 CPU 표본이 겹쳐 읽히지 않는다.
 let resourcesBusy = null;
-function resources() {
-  if (lastResources && Date.now() - lastResources.atMs < 5000) return Promise.resolve(lastResources);
-  if (!resourcesBusy) resourcesBusy = measureResources().catch(() => {
+let resourceOwner;
+function resources(inventory) {
+  if (inventory !== resourceOwner) {
+    if (resourcesBusy) return resourcesBusy.then(() => resources(inventory));
+    resourceOwner = inventory;
+    lastResources = null;
+  }
+  const age = lastResources && Date.now() - lastResources.atMs;
+  if (lastResources && age >= 0 && age < 5000) return Promise.resolve(lastResources);
+  if (!resourcesBusy) resourcesBusy = measureResources(inventory).catch(() => {
     // 장부 읽기부터 측정까지 어느 단계에서 실패해도 경로나 오류 원문을 노출하지 않는다.
     lastSample = null;
     lastResources = null;
@@ -2996,7 +3242,7 @@ function resources() {
   }).finally(() => { resourcesBusy = null; });
   return resourcesBusy;
 }
-async function measureResources() {
+async function measureResources(inventory) {
   const mac = process.platform === 'darwin';
   const list = mac ? [] : await psList();
   if (!list) return { error: process.platform === 'win32' ? '프로세스 목록을 읽지 못했습니다.' : '이 OS에서는 세션별 리소스를 아직 읽지 않습니다.', sessions: [] };
@@ -3007,7 +3253,7 @@ async function measureResources() {
   if (lastSample && sys.total > lastSample.sys.total) {
     systemCpu = Math.round((1 - (sys.idle - lastSample.sys.idle) / (sys.total - lastSample.sys.total)) * 100);
   }
-  const s = state();
+  const s = projectState();
   const byCtx = {};
   // 진행 중인 배정을 우선한다. Mac에서는 서로 다른 활성 작업 중 하나를 임의로 고르지 않는다.
   for (const p of s.projects) for (const t of allTasks(p)) {
@@ -3022,7 +3268,9 @@ async function measureResources() {
   }
   if (mac) {
     const result = await require('./macos-resources').collect({
-      agents: AGENTS, orca: ORCA, workers: () => readOrcaWorkers({ verifyTerminals: true }), orchestrator: orchestratorTerminal(),
+      agents: AGENTS, orchestrator: orchestratorTerminal(),
+      ...(inventory ? { live: inventory.live, workers: () => inventory.workers } :
+        { orca: ORCA, workers: () => readOrcaWorkers({ verifyTerminals: true }) }),
       pms: pmTerminals(), byCtx, previous: lastSample, at, cores,
     });
     if (!result) throw new Error('Mac 리소스 수집 실패');
@@ -3035,8 +3283,8 @@ async function measureResources() {
   const kids = new Map();
   for (const x of list) { if (!kids.has(x.p)) kids.set(x.p, []); kids.get(x.p).push(x); }
   const taskIds = new Map(); s.projects.forEach(p => allTasks(p).forEach(t => taskIds.set(t.id, { title: t.title, project: p.name })));
-  const ow = list.some(x => String(x.l || '').includes('You are a worker started by Orca')) ? await orcaWorkers() : null;
-  let orcaAgents = null; // 장부에 없는 워커의 작업 번호를 Orca 탭 제목에서 찾을 때만 읽는다.
+  const ow = inventory ? inventory.workers : list.some(x => String(x.l || '').includes('You are a worker started by Orca')) ? await orcaWorkers() : null;
+  let orcaAgents = inventory?.tasks; // 장부에 없는 워커의 작업 번호를 Orca 탭 제목에서 찾을 때만 읽는다.
   const sessions = [];
   const owned = new Set(); // 세션에 속한 프로세스 id
   for (const x of list) {
@@ -3168,8 +3416,8 @@ const shortHash = h => String(h || '').slice(0, 7);
 const autoMode = disk => (disk && disk.autoRestart === 'off' ? 'off' : 'on'); // config.json에 값이 없으면 켬(결정 2번)
 // 서버 내부 작업. 페이지의 "지금 재시작해도 되는가"(AP-67)와 자동 재시작이 같은 값을 쓴다.
 function serverJobs() {
-  let collect = false; try { collect = collectState().running || collectStarting; } catch { collect = null; }
-  return { sync: syncing, shutdown: shutdown.running, team: teamModule.blocked(ROOT), digest: !!digestRun, tidy: tidyBusy, collect, prs: prBusy };
+  let collect = false; try { collect = collectState(true).running || collectStarting; } catch { collect = null; }
+  return { sync: syncing, shutdown: shutdown.running, team: teamModule.blocked(ROOT), digest: !!digestRun, tidy: tidyBusy, collect, prs: watching.size > 0 };
 }
 // 최근 2분 안에 바뀐 장부·보고서·결정 파일이 있는가. 폴더를 읽지 못하면 null(모름).
 function recentlyWritten(now) {
@@ -3329,7 +3577,7 @@ function autoRestartView(disk) {
 const updateMod = require('./update');
 const updater = updateMod.createUpdater({
   enabled: installation && RUNNING.git, root: () => versionMod.watchRoot(), dataRoot: ROOT,
-  safety: async fresh => restartNow(state(), fresh ? await freshOrcaWorkers() : orcaWorkerCache.data),
+  safety: async fresh => manualSafety(fresh),
   failed: () => readFailed(), busy: () => auto.going || !!auto.deciding,
 });
 function setUpdateCheck(mode) {
@@ -3342,12 +3590,20 @@ function setUpdateCheck(mode) {
   return [200, updater.status()];
 }
 // POST /api/update. action: check(지금 확인), seen(팝업을 본 버전), on/off(확인 켜기·끄기), apply(업데이트, commit 필요).
-async function updateAction(body) {
+async function updateAction(body,authorize) {
   const a = body.action;
   if (a === 'check') return [200, await updater.check()];
   if (a === 'seen') return updater.markSeen(body.version);
   if (a === 'on' || a === 'off') return setUpdateCheck(a);
-  if (a === 'apply') { const out = await updater.apply(body.commit); diskFresh().catch(() => {}); return out; }
+  if (a === 'apply') {
+    const service=backupService, commit=body.commit;
+    return beforeUpdate(service, async finish=>{
+      const out = await updater.apply(commit,(root,target)=>
+        root===ROOT && target===commit && body.commit===commit && service===backupService && finish());
+      diskFresh().catch(() => {});
+      return out;
+    },authorize);
+  }
   return [400, { error: 'action이 틀립니다.' }];
 }
 // 설정 > 버전과 재시작의 켜기/끄기. 실제 폴더의 platform/config.json의 autoRestart만 바꾼다. 이 값은 재시작 판정에서 빠진다.
@@ -3439,7 +3695,7 @@ async function screenChecksDone() {
   return [200, { ok: true, results }];
 }
 
-async function readWriteBody(req, maxChars) {
+async function readWriteBody(req, maxChars, { uniqueKeys = false } = {}) {
   const maxBytes = maxChars * 4; // UTF-8 한 글자는 4바이트를 넘지 않는다. 글자 수는 읽은 뒤 다시 센다.
   const origin = req.headers.origin;
   if (req.headers['x-decision-page'] !== '1' || (origin && !HOSTS.has(origin.replace(/^https?:\/\//, '')))) return [403, { error: 'forbidden' }];
@@ -3451,13 +3707,28 @@ async function readWriteBody(req, maxChars) {
   if (raw.length > maxChars) return [413, { error: '너무 깁니다.' }];
   let body; try { body = JSON.parse(raw || '{}'); } catch { return [400, { error: 'JSON 형식이 틀립니다.' }]; }
   if (!body || typeof body !== 'object' || Array.isArray(body)) return [400, { error: 'JSON 형식이 틀립니다.' }];
+  // Settings writes may arrive directly or in a managed data envelope.
+  if ((uniqueKeys || body.route==='settings/tabs') &&
+      !tabSettings.uniqueKeys(raw,body)) return [400,{error:'중복된 설정 키가 있습니다.'}];
   return [0, body];
 }
-function send(res, code, obj, invalidate) {
-  let data = JSON.stringify(obj);
+function send(res, code, obj, invalidate, decisions) {
+  // Keep the full response byte-for-byte while avoiding a second large UTF-16 string.
+  const encode=()=>{
+    if(!decisions || !res.socket) return JSON.stringify(obj);
+    const {projects,decisions:rows,...rest}=obj;
+    return [Buffer.from('{"projects":'+JSON.stringify(projects)+',"decisions":'),
+      decisions,Buffer.from(','+JSON.stringify(rest).slice(1))];
+  };
+  let data = encode();
   // 한 번에 적어도 한 수치를 지운다. 다시 인코딩한 응답도 헤더 전 검증한다.
-  while (invalidate?.()) data = JSON.stringify(obj);
+  while (invalidate?.()) data = encode();
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  if(Array.isArray(data)){
+    res.write(data[0]);
+    res.write(data[1]);
+    return res.end(data[2]);
+  }
   res.end(data);
 }
 
@@ -3472,6 +3743,54 @@ function publicProjects(projects) {
 }
 
 const display = LOCAL ? read => read(null) : require('./terminal-display').createDisplay({ root: ROOT, orca, workerCtxs, stopReason });
+
+const beforeUpdate=stateAPI.updateGate();
+let backupService, updateOwner, backupSpace;
+function configureBackup(options){
+  if(LOCAL || ROOT!==path.resolve(__dirname,'..') || backupService) throw Error('forbidden');
+  const service=require('./backup').createBackupService({...options,root:ROOT});
+  backupService=stateAPI.protectedBackup({...service,backup(...args){
+    if(!teamModule.blocked(ROOT)) recoverPublications();
+    return service.backup(...args);
+  }},options.vault);
+  // Only an already held exclusive grant may be supplied by the trusted configurator.
+  updateOwner=options.updateOwner;
+  backupSpace=options.workspaceId;
+  return backupService;
+}
+const notices=stateAPI.notices(ROOT);
+const source=()=>require('./terminal-display').books(ROOT);
+const activity=stateAPI.collector({
+  enabled:!LOCAL && process.env.STATE_COLLECTION!=='off',
+  source:()=>!teamModule.blocked(ROOT) && source(),
+  async sample(allowed=()=>!teamModule.blocked(ROOT)){
+    const inventory={};
+    const [result,workers]=await Promise.all([
+      display(snapshot=>projectState(snapshot),allowed,inventory),readOrcaWorkers({strict:true,allowed})
+    ]);
+    return {...result,workers,inventory:{...inventory,workers}};
+  }
+});
+async function readSnapshot(){
+  if(teamModule.blocked(ROOT)) throw Error('blocked');
+  const key=source(), [registry,ledgers]=JSON.parse(key);
+  const s=stateWithProgress({registry,ledgers},true,true);
+  if(s.dependencies.failures.length || source()!==key || teamModule.blocked(ROOT)) throw Error('incomplete');
+  return stateAPI.projectSnapshot(s,[ROOT,localPrefix,key]);
+}
+let queries;
+function workspaceQueries(){
+  return queries??=require('./workspace-queries').createQueries({
+    root:ROOT,readSnapshot,sqlite:!LOCAL && process.env.WORKSPACE_SQLITE==='1'
+  });
+}
+function summarize({last,sections,...d},revisions){
+  if(['open','question','draft'].includes(d.status)){
+    // Match the parsed source before the filename id and archive flag are added.
+    return {...d,sections,expected:revisions.get(d.id)};
+  }
+  return {...d,sections:{'질문':(sections['질문']||'').split(/\r?\n/)[0]}};
+}
 
 async function teamActivity(project) {
   const reg=teamModule.registry(ROOT);
@@ -3535,23 +3854,31 @@ const teamModule=require('./project-team');
 const team=teamModule.create({root:ROOT,activity:teamActivity});
 
 const manager=!LOCAL && ROOT===path.resolve(__dirname,'..') ? require('./workspace-session').create(internal,send) : null;
-async function internal(call) {
+async function internal(call,authorize) {
   if(!require('./workspace-session').allowed(call,LOCAL)) throw Error('forbidden');
   const {method,route,query,body}=call;
   const host='127.0.0.1:'+PORT;
   const search=new URLSearchParams(query).toString();
-  const req={method,url:localPrefix+'/api/'+route+(search?'?'+search:''),
+  const req={method,authorize,url:localPrefix+'/api/'+route+(search?'?'+search:''),
     headers:{host,origin:'http://'+host,'x-decision-page':'1','content-type':'application/json','sec-fetch-site':'same-origin'},
     async *[Symbol.asyncIterator]() { if(body) yield Buffer.from(JSON.stringify(body)); }};
   let code,value;
   await handlePage(req,{setHeader(){},writeHead(c){code=c;},end(data){value=JSON.parse(data);}});
   if(!code) throw Error('incomplete');
-  return {code,value};
+  const result={code,value};
+  if(code===200 && req.validateRead) Object.defineProperty(result,'validateRead',{value:req.validateRead});
+  return result;
 }
-async function handlePage(req,res) {
+async function handlePage(req,res,retryRead=true) {
   try {
     if (!HOSTS.has(req.headers.host || '')) return send(res, 403, { error: 'forbidden' });
     const url = new URL(req.url, `http://${req.headers.host}`);
+    if (req.headers.origin && req.headers.origin!=='http://'+req.headers.host && url.pathname.endsWith('/api/state'))
+      return send(res,403,{error:'forbidden'});
+    if(req.method==='POST' && !url.pathname.startsWith('/api/workspaces/') && url.pathname!=='/api/page/editing'){
+      if(res.once) res.once('finish',notices.dirty);
+      else notices.dirty();
+    }
     const action=req.url.match(/^\/api\/workspaces\/([a-z]+)$/);
     if(action) {
       res.setHeader('Referrer-Policy','no-referrer');
@@ -3622,25 +3949,109 @@ async function handlePage(req,res) {
         if (teamModule.blocked(ROOT)) return send(res,409,{error:'팀 변경 또는 복구 확인 중입니다. PM에게 확인하세요.'});
         const stamp = req.headers['x-state-read'];
         if (/^[a-f0-9-]{36}$/.test(stamp || '')) res.setHeader('X-State-Read', stamp);
-        let registry;
-        const s = await display(snapshot => {
-          registry = snapshot?.registry;
-          return stateWithProgress(snapshot,true);
-        });
-        if (teamModule.blocked(ROOT)) return send(res,409,{error:'팀 변경 또는 복구 확인 중입니다. PM에게 확인하세요.'});
-        if (registry === undefined || !registeredProjects(registry).size) {
-          s.sessions = [];
-          s.verifiedSessions = false;
+        if(url.searchParams.has('kind')){
+          const kind=url.searchParams.get('kind'),q=url.searchParams.get('q');
+          if(url.searchParams.size!==2 || !['task','decision','doneLog'].includes(kind) ||
+             q===null || q.length>256) return send(res,400,{error:'query'});
+          let version=notices.version();
+          try {
+            const {rows,counts,backend,total,revision}=await workspaceQueries().query({kind,q});
+            // Unrelated watcher events can arrive while SQLite opens. Revalidate the
+            // authorized source and keep the final generation fence, never reuse changed rows.
+            if(version!==notices.version()){
+              version=notices.version();
+              if((await readSnapshot()).revision!==revision) throw Error('changed');
+            }
+            if(teamModule.blocked(ROOT) || version!==notices.version()) throw Error('changed');
+            return send(res,200,{rows,counts,backend,total,version});
+          } catch {return send(res,503,{error:'검색 결과를 확인하지 못했습니다.'});}
         }
+        const cards=!LOCAL && url.searchParams.get('view')==='cards';
+        const view=cards?'home':url.searchParams.get('view'), id=url.searchParams.get('decision');
+        const known=url.searchParams.get('known');
+        const delta=view==='home' && url.searchParams.size===2 && /^[a-zA-Z0-9_-]{43}$/.test(known||'');
+        if(!delta && url.searchParams.size && (url.searchParams.size!==1 ||
+            !(view==='summary'||view==='home'||view==='version'||ID_RE.test(id||'')))) return send(res,400,{error:'invalid state view'});
+        const version=notices.version();
+        if(view==='version') return send(res,200,{version});
+        let key;
+        try { key=source(); } catch { activity.invalidate(); }
+        const [registry,ledgers]=key?JSON.parse(key):[];
+        let before=access();
+        const {state:s,generation,reused}=await decisionStore.read(!LOCAL && !!key && retryRead,
+          current=>stateWithProgress(key?{registry,ledgers}:null,true,false,current));
+        const validate=()=>{
+          if(teamModule.blocked(ROOT) || (key && key!==source())) throw Error('changed');
+        };
+        const stale=Error('stale generation');
+        const validateGeneration=()=>{
+          validate();
+          if(access()!==before || !decisionStore.valid(generation)) throw stale;
+        };
+        if(req.authorize) req.validateRead=validateGeneration;
+        if(!key) activity.invalidate();
+        function respond(value,check,bytes,code=200){
+          try {
+            return send(res,code,value,()=>{
+              validateGeneration();
+              return check?.();
+            },bytes);
+          } catch(e){
+            if(res.headersSent) throw e;
+            if(e===stale && reused && retryRead) return handlePage(req,res,false);
+            return send(res,409,{error:'상태가 바뀌었습니다.'});
+          }
+        }
+        try { validate(); }
+        catch { return send(res,409,{error:'상태가 바뀌었습니다.'}); }
+        if(id){
+          const decision=s.decisions.find(d=>d.id===id);
+          return decision ? respond({version,decision,expected:generation.revisions.get(id)}) : respond({error:'결정을 찾지 못했습니다.'},null,null,404);
+        }
+        if(!registry || !registeredProjects(registry).size) activity.invalidate();
+        const {workers,...session}=activity.read(key);
+        Object.assign(s,session);
         let invalidate;
-        return send(res, 200, {
+        const page={
           ...s,
           profileKind: ROOT === path.resolve(__dirname, '..') ? 'personal' : LOCAL ? 'company' : 'unknown',
-          ...(LOCAL && { localProfile:true, localRoot:ROOT, workspace }), roleDefaults, projects: withStall(publicProjects(s.projects)), myPrs: myPrsView(s.projects, registry), deploy: deployView(s.projects), integrations: integ.view(ROOT),
-          tabs: tabSettings.load(ROOT), leads: leadView(s.projects, registry), queue: queueView(s.projects, check=>{invalidate=check;}),
-          lifecycle, trustGaps: LOCAL ? null : trustGaps(), restart: LOCAL ? null : restartNow(s, orcaWorkerCache.data), screenChecks: LOCAL ? null : (() => { try { return screenChecks(s.projects); } catch { return null; } })(),
+          ...(LOCAL && { localProfile:true, localRoot:ROOT, workspace }), roleDefaults, projects: withStall(publicProjects(s.projects)), myPrs: myPrsView(s.projects, registry), deploy: deployView(s.projects), integrations: integ.view(ROOT,LOCAL),
+          tabs: tabSettings.load(ROOT), leads: leadView(s.projects, registry,workers), queue: queueView(s.projects, check=>{invalidate=check;},{data:workers,at:s.checkedAt}),
+          lifecycle, trustGaps: LOCAL ? null : trustGaps(), restart: LOCAL || !workers ? null : restartNow(s, workers), screenChecks: LOCAL ? null : (() => { try { return screenChecks(s.projects); } catch { return null; } })(),
           ...(all => ({ requests: all.filter(r => r.status === 'new' || r.status === 'handled').slice(0, 5), requestLog: all.filter(r => r.status === 'new' || r.status === 'handled'), drafts: all.filter(r => r.status === 'draft') }))(requests()), collect: collectState(), sync: syncView(), alertBrief: latestAlert(), alertBoard: (() => { try { return alertBoard(); } catch (e) { console.error('alertBoard 계산 실패:', e && e.message); return null; } })()
-        }, invalidate);
+        };
+        const check = () => {
+          const changed = invalidate?.();
+          if (before && access()!==before) {
+            before = access();
+            for (const p of page.projects) for (const t of [...p.tasks,...p.doneArchived]) {
+              t.progress = taskProgress(t,s.decisions,p.name,true,false);
+              delete t.review; delete t.prReq; delete t.prReview; delete t.teamShare;
+              t.prStates = []; t.prs = [];
+            }
+            page.deploy = page.myPrs = null;
+            page.integrations = integ.view(ROOT,LOCAL);
+            page.tabs = tabSettings.load(ROOT);
+            return true;
+          }
+          return changed;
+        };
+        check();
+        if (!page.integrations.features.prTab)
+          for (const p of page.projects) for (const t of [...p.tasks,...p.doneArchived]) t.prs = [];
+        if(view==='summary'||view==='home'){
+          page.version=version;
+          if(view==='home' && !LOCAL){
+            page.historyRevision=stateAPI.projectSnapshot(s,[ROOT,localPrefix,generation.digest]).revision;
+            page.closedIds=s.decisions.filter(d=>!UNANSWERED.includes(d.status)).map(d=>d.id);
+            page.decisions=s.decisions.filter(d=>UNANSWERED.includes(d.status)).map(d=>summarize(d,generation.revisions));
+            require('./decision-view').compact(page,known,[ROOT,localPrefix],cards);
+          } else {
+            page.historyRevision=stateAPI.projectSnapshot(s,[ROOT,localPrefix,s.decisions]).revision;
+            page.decisions=s.decisions.map(d=>summarize(d,generation.revisions));
+          }
+        }
+        return respond(page,invalidate,!view && generation.bytes);
       } catch { return send(res, 500, { error: '상태를 확인하지 못했습니다.' }); }
     }
     if (req.method === 'GET' && url.pathname === '/api/metrics') {
@@ -3651,7 +4062,7 @@ async function handlePage(req,res) {
       return send(res, 200, await metrics(date));
     }
     if (req.method === 'GET' && url.pathname === '/api/load') return send(res, 200, { cpu: loadNow, ...(LOCAL && { localProfile:true }) });
-    if (req.method === 'GET' && url.pathname === '/api/restart-safety') return send(res, 200, restartNow(state(), await freshOrcaWorkers()) || { safe: false, reasons: ['계산 실패'] }); // AP-67: Orca를 새로 읽는다
+    if (req.method === 'GET' && url.pathname === '/api/restart-safety') return send(res, 200, await manualSafety(true)); // AP-67: Orca를 새로 읽는다
     if (req.method === 'GET' && url.pathname === '/api/version') {
       // git을 쓰지 않는 사본(로컬 프로필)은 읽기가 곧바로 끝난다. 첫 요청만 한 차례 양보하고, git은 기다리지 않는다.
       if (!diskState.info) { diskNow(); await new Promise(r => setImmediate(r)); }
@@ -3677,10 +4088,55 @@ async function handlePage(req,res) {
       if (bad) return send(res, bad, body);
       if (!require('./workspace-session').allowed({method:'POST',route:'update',query:{},body},false))
         return send(res,400,{error:'업데이트 요청을 확인하세요.'});
-      const [code, out] = await updateAction(body);
+      const authorize=async()=>{
+        if(req.authorize) await req.authorize();
+        if(req.aborted || res.destroyed || LOCAL || !installation || teamModule.blocked(ROOT)) throw Error('forbidden');
+      };
+      if(body.action==='apply') {
+        const denied=()=>send(res,503,{error:'업데이트 권한을 확인하지 못했습니다.'});
+        const source=req.authorize, target=body.commit;
+        let grant, owner, teamKey;
+        const current=()=>req.authorize===source && grant()===true &&
+          updateOwner()===owner && owner.exclusive===true && owner.root===ROOT &&
+          owner.workspaceId===backupSpace && owner.commit===target && body.commit===target &&
+          teamModule.registry(ROOT).table.key===teamKey && teamModule.blocked(ROOT)===false &&
+          !req.aborted && !res.destroyed && !LOCAL && installation;
+        try {
+          if(!backupService || typeof source!=='function') return denied();
+          owner=updateOwner();
+          teamKey=teamModule.registry(ROOT).table.key;
+          if(!owner || typeof owner!=='object' || !Object.isFrozen(owner) ||
+             typeof teamKey!=='string' || !teamKey) return denied();
+          grant=await req.authorize();
+          if(!current()) return denied();
+        } catch {return denied();}
+        const [code,out]=await updateAction(body,async()=>{
+          if(req.authorize!==source || await req.authorize()!==grant) throw Error('forbidden');
+          return current;
+        });
+        return send(res,code,out);
+      }
+      await authorize();
+      const [code, out] = await updateAction(body,authorize);
       return send(res, code, out);
     }
-    if (req.method === 'GET' && url.pathname === '/api/resources') return send(res, 200, { ...(await resources()), cpuHistory });
+    if (req.method === 'GET' && url.pathname === '/api/resources') {
+      const current=()=>{
+        try {
+          if(!LOCAL && !teamModule.blocked(ROOT)) return activity.resources(source());
+        } catch { /* Never reuse assignments after an unreadable source. */ }
+        activity.invalidate();
+        return null;
+      };
+      const inventory=current();
+      if(!inventory?.live || !inventory.tasks)
+        return send(res,200,{error:'Orca 연결과 배정을 확인하지 못했습니다.',sessions:[],cpuHistory});
+      const result=await resources(inventory);
+      const validate=()=>{if(current()!==inventory) throw Error('changed');};
+      if(req.authorize) req.validateRead=validate;
+      try { return send(res,200,{...result,cpuHistory},validate); }
+      catch { return send(res,409,{error:'리소스 정보가 바뀌었습니다.'}); }
+    }
     if (req.method === 'GET' && url.pathname === '/api/report') {
       const date = url.searchParams.get('date') || taskState.day();
       if (!taskState.valid(date)) return send(res, 400, { error: '날짜 형식이 틀립니다.' });
@@ -3739,21 +4195,22 @@ async function handlePage(req,res) {
       const [code, out] = await syncPost(body);
       return send(res, code, out);
     }
-    if (req.method === 'GET' && url.pathname === '/api/integrations') return send(res, 200, integ.view(ROOT));
+    if (req.method === 'GET' && url.pathname === '/api/integrations') { access(); return send(res, 200, integ.view(ROOT,LOCAL)); }
     if (req.method === 'POST' && url.pathname === '/api/integrations') { // AP-37: 연동 설정 저장
-      const [bad, body] = await readWriteBody(req, 4000); // AP-51: 공용 확인 함수
+      const [bad, body] = await readWriteBody(req, 4000, { uniqueKeys: true }); // AP-51: 공용 확인 함수
       if (bad) return send(res, bad, body);
-      const [code, out] = integ.save(ROOT, body); return send(res, code, out);
+      const [code, out] = integ.save(ROOT, body); access(); return send(res, code, out);
     }
     if (req.method === 'POST' && url.pathname === '/api/settings/tabs') { // AP-37 추가 범위: 탭 설정 저장
-      const [bad, body] = await readWriteBody(req, 4000); // AP-51: 공용 확인 함수
+      const [bad, body] = await readWriteBody(req, 4000, { uniqueKeys: true }); // AP-51: 공용 확인 함수
       if (bad) return send(res, bad, body);
-      const [code, out] = tabSettings.save(ROOT, body); return send(res, code, out);
+      const [code, out] = tabSettings.save(ROOT, body); access(); return send(res, code, out);
     }
     if (req.method === 'POST' && url.pathname === '/api/deploy/mark') { // AP-33: workflow가 없는 저장소의 "배포함"
       const [bad, body] = await readWriteBody(req, 4000); // AP-51: 공용 확인 함수
       if (bad) return send(res, bad, body);
-      if (!featureOn('deploy')) return send(res, 409, { error: '코드 저장소 연동이 "없음"이라 배포 확인을 쓰지 않습니다.' });
+      const deploy = deployment();
+      if (!deploy) return send(res,...denied);
       const [code, out] = deploy.mark(body); return send(res, code, out);
     }
     if (req.method === 'POST' && url.pathname === '/api/alerts/ack') { // AP-29: 알림 상태판의 확인함
@@ -3776,8 +4233,10 @@ async function handlePage(req,res) {
       // 다른 사이트가 보낸 요청을 막는다: 브라우저는 이 헤더를 다른 출처에서 사전 허가 없이 붙이지 못한다. AP-51: 공용 확인 함수로 모았다.
       const [bad, body] = await readWriteBody(req, 20000);
       if (bad) return send(res, bad, body);
-      if ((prAct || skip) && !featureOn('prRequest')) return send(res, 409, { error: '코드 저장소 연동이 "없음"이라 PR 요청을 받지 않습니다.' });
-      if (ask) { const [code, out] = await newRequest(body); return send(res, code, out); }
+      if (req.authorize && (ask || draftDo || m)) {
+        try {await req.authorize();} catch {return send(res,403,{error:'forbidden'});}
+      }
+      if (ask) { const [code, out] = await newRequest(body,req.authorize); return send(res, code, out); }
       if (draftDo) { const [code, out] = draftDo === 'approve' ? await approveDraft(body) : dropDraft(body); return send(res, code, out); }
       if (collect) return send(res, 200, await startCollect());
       if (todo) { const [code, out] = await todoDone(body); return send(res, code, out); }
@@ -3808,15 +4267,22 @@ async function handlePage(req,res) {
   }
 }
 const ipcOnly=LOCAL && process.send && require.main?.filename===path.join(__dirname,'workspace-session.js');
-module.exports={internal};
+module.exports={internal,configureBackup,readSnapshot,workspaceQueries};
 const pageServer=ipcOnly?null:http.createServer(handlePage);
 if(manager) pageServer.on('close',()=>manager.close());
+notices.start();
+if(pageServer) pageServer.on('close',()=>{notices.close();activity.invalidate();queries?.close();});
 if(pageServer) pageServer.listen(PORT, '127.0.0.1', () => {
   if (LOCAL) {
     console.log(`로컬 프로필 http://127.0.0.1:${PORT}  (폴더: ${ROOT}, 자동화·동기화 꺼짐, 종료 Ctrl+C)`);
     return;
   }
   console.log(`판단 대기 페이지: http://127.0.0.1:${PORT}  (폴더: ${ROOT}, PM 알림: ${NOTIFY ? '켬' : '끔'}, 자동 점검: ${SWEEP_MS ? SWEEP_MS / 1000 + '초' : '끔'}, 전달 방식: ${SELF ? 'Orca 메시지' : '터미널 입력'})`);
+  const collectActivity=()=>activity.tick()?.then(notices.dirty);
+  collectActivity();
+  const sampler=setInterval(collectActivity,20000);
+  sampler.unref();
+  pageServer.once('close',()=>clearInterval(sampler));
   setInterval(() => { // 워커가 무거운 명령 전에 묻는 PC 전체 CPU. 5초 평균이다.
     const c = cpuTotals(); const d = c.total - loadPrev.total;
     if (d > 0) loadNow = Math.round((1 - (c.idle - loadPrev.idle) / d) * 100);
